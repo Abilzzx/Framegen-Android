@@ -1,0 +1,18 @@
+plugins {
+    id 'com.android.application' version '9.5.2'
+}
+android {
+    namespace 'app.framegen.android'
+    compileSdk 37
+    defaultConfig {
+        applicationId 'app.framegen.android'
+        minSdk 29
+        targetSdk 36
+        versionCode 21
+        versionName '0.21.0-alpha'
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.9.0'
+}
