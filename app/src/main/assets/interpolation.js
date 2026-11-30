@@ -23,6 +23,9 @@ struct VertexOutput {
 
 let targetFps = 0;
 let compatibilityOnly = false;
+let flyHigh = false;
+let animeSmoothing = true;
+let portableGpu = false;
 let quality = 0;
 let powerTier = 0;
 let model;
@@ -332,14 +335,20 @@ async function makeNeuralBackend(canvas, video, adapter, mode, weights, valid, o
     }
 }
 
-function makeCanvas(video, shortSide, longSide) {
+function frameDimensions(video, shortSide, longSide, aligned = true) {
     const sw = video.videoWidth;
     const sh = video.videoHeight;
     const scale = Math.min(1, shortSide / Math.min(sw, sh), longSide / Math.max(sw, sh));
-    const align = value => Math.max(16, Math.round(value * scale / 16) * 16);
+    const unit = aligned ? 16 : 1;
+    const align = value => Math.max(unit, Math.round(value * scale / unit) * unit);
+    return { width: align(sw), height: align(sh) };
+}
+
+function makeCanvas(video, shortSide, longSide, aligned = true) {
+    const { width, height } = frameDimensions(video, shortSide, longSide, aligned);
     const canvas = document.createElement('canvas');
-    canvas.width = align(sw);
-    canvas.height = align(sh);
+    canvas.width = width;
+    canvas.height = height;
     canvas.setAttribute('aria-hidden', 'true');
     canvas.style.cssText = 'all:initial!important;position:fixed!important;'
         + 'pointer-events:none!important;z-index:2147483000!important;visibility:hidden!important;'
@@ -362,10 +371,12 @@ function hideCanvas(active) {
     active.visible = false;
 }
 
-function clearPair(active) {
+function clearPair(active, resetBackend = true) {
+    if (resetBackend) active.backend?.reset?.();
     active.pairs.length = 0;
     active.mediaTime = NaN;
     active.anchorWall = NaN;
+    active.lastRenderCallback = active.renderInterval = undefined;
     active.frameClock = null;
     active.lastSampleTime = null;
     active.lastAnchor = null;
@@ -377,12 +388,13 @@ function clearPair(active) {
 
 function discardBackend(active) {
     active.attempt++;
-    clearPair(active);
+    clearPair(active, false);
     active.pendingDraws = 0;
     active.canvas?.remove();
     active.backend?.destroy();
     active.backend = active.canvas = null;
     active.outputFps = active.generatedFps = active.drawn = active.generated = 0;
+    active.engineInputFps = null;
 }
 
 function stop() {
@@ -403,6 +415,22 @@ function describeNeuralError(error) {
 function fallback(active, kind, error) {
     if (session !== active) return;
     const denied = error?.name === 'SecurityError';
+    if (!denied && kind === 'flyhigh') {
+        if (portableGpu && active.backend?.captureMode() === 'WebGPU' && !active.flyHighCanvasCapture) {
+            // Some MediaTek WebView drivers fail when sampling the hardware decoder texture.
+            active.flyHighCanvasCapture = true;
+            discardBackend(active);
+            prepareBackend(active, 'flyhigh');
+            return;
+        }
+        if (active.backend && !active.backend.portable && !active.flyHighPortable) {
+            active.flyHighPortable = true;
+            discardBackend(active);
+            prepareBackend(active, 'flyhigh');
+            return;
+        }
+        active.flyHighFailure = describeNeuralError(error);
+    }
     if (!denied && kind === 'neural') neuralFailure = describeNeuralError(error);
     if (!denied && kind === 'neural-gl') webGlNeuralFailure = describeNeuralError(error);
     discardBackend(active);
@@ -410,7 +438,9 @@ function fallback(active, kind, error) {
         active.tried = true;
         active.status = denied ? 'Веб-плеер закрыл доступ к кадрам.' : 'FG недоступен для этого видео.';
     } else {
-        prepareBackend(active, kind === 'neural' ? 'neural-gl' : kind === 'motion' ? 'blend' : 'motion');
+        prepareBackend(active, kind === 'flyhigh' && (portableGpu || useFlyHighCadence(active)) ? 'motion'
+            : kind === 'flyhigh' || kind === 'neural' ? 'neural-gl'
+            : kind === 'motion' ? 'blend' : 'motion');
     }
 }
 
@@ -419,17 +449,40 @@ async function prepareBackend(active, first) {
     const attempt = ++active.attempt;
     const valid = () => session === active && attempt === active.attempt;
     const { video } = active;
-    const kinds = ['neural', 'neural-gl', 'motion', 'blend'];
+    const kinds = ['flyhigh', 'neural', 'neural-gl', 'motion', 'blend'];
     for (const kind of kinds.slice(kinds.indexOf(first))) {
         if (!valid()) return;
+        if (first === 'flyhigh' && kind === 'neural') continue;
+        if (first === 'flyhigh' && (portableGpu || useFlyHighCadence(active)) && kind === 'neural-gl') continue;
         if (kind === 'neural-gl' && webGlNeuralFailure) continue;
-        const isNeural = kind === 'neural' || kind === 'neural-gl';
-        active.status = isNeural ? 'Настройка ИИ…' : 'Запуск совместимого режима…';
+        const isNeural = kind === 'flyhigh' || kind === 'neural' || kind === 'neural-gl';
+        active.status = kind === 'flyhigh' ? 'Запуск FlyHigh…'
+            : isNeural ? 'Настройка ИИ…' : 'Запуск совместимого режима…';
         const onError = error => { if (valid()) fallback(active, kind, error); };
         try {
             let canvas;
             let backend;
-            if (kind === 'neural') {
+            if (kind === 'flyhigh') {
+                const portable = portableGpu || active.flyHighPortable;
+                const large = quality > 0 && !portable && powerTier === 0;
+                const cadence = useFlyHighCadence(active);
+                // Anime uses the GPU-only path to avoid per-frame classification readback.
+                const fastLevel = targetFps >= 90 || cadence
+                    ? Math.max(active.flyHighLevel ?? 0, portable || powerTier ? 1 : 0) : -1;
+                const sizes = cadence ? [[320, 576], [288, 512], [224, 400]]
+                    : [large ? [480, 854] : [384, 688], [320, 576], [256, 464]];
+                const modelFrame = fastLevel >= 0 ? frameDimensions(video, ...sizes[fastLevel])
+                    : large ? frameDimensions(video, 540, 960)
+                    : portable || powerTier ? frameDimensions(video, 288, 512) : frameDimensions(video, 384, 688);
+                const fullResolution = !portable && !powerTier
+                    && (fastLevel === 0 || (youtube && fastLevel !== 2));
+                const displaySize = fullResolution ? [1080, 1920]
+                    : fastLevel === 2 && !youtube ? [540, 960] : [720, 1280];
+                canvas = makeCanvas(video, ...displaySize, false);
+                backend = await makeFlyHighBackend(canvas, modelFrame, video, targetFps, cadence, fastLevel,
+                    portable, valid, onError, active.flyHighCanvasCapture);
+                if (fastLevel >= 0) active.flyHighLevel = fastLevel;
+            } else if (kind === 'neural') {
                 let adapter = await navigator.gpu?.requestAdapter();
                 if (!valid()) return;
                 if (!adapter) throw new Error('WebGPU недоступен.');
@@ -437,7 +490,7 @@ async function prepareBackend(active, first) {
                     throw new Error('Видео превышает лимит текстуры WebGPU.');
                 }
                 const weights = await fetchModel();
-                let modes = adapter.features.has('shader-f16')
+                let modes = portableGpu ? ['FP32'] : adapter.features.has('shader-f16')
                     ? ['FP16', 'FP16 совместимый', 'FP32'] : ['FP32'];
                 if (modes.includes(lastNeuralMode)) modes = modes.slice(modes.indexOf(lastNeuralMode));
                 const errors = [];
@@ -462,15 +515,17 @@ async function prepareBackend(active, first) {
             } else {
                 const weights = kind === 'neural-gl' ? await fetchModel() : null;
                 if (!valid()) return;
-                const economical = powerTier !== 0 || active.reducedResolution;
-                canvas = economical
+                const economical = powerTier !== 0 || active.reducedResolution || portableGpu;
+                canvas = portableGpu && kind === 'motion'
+                    ? active.reducedResolution ? makeCanvas(video, 360, 640) : makeCanvas(video, 540, 960)
+                    : economical
                     ? makeCanvas(video, powerTier < 2 && (quality || active.reducedResolution) ? 480 : 360,
                         powerTier < 2 && (quality || active.reducedResolution) ? 854 : 640)
                     : youtube ? makeCanvas(video, quality ? 720 : 576, quality ? 1280 : 1024)
                         : makeCanvas(video, quality ? 720 : 480, quality ? 1280 : 848);
                 backend = kind === 'blend' ? makeBlendBackend(canvas, video)
                     : makeMotionBackend(canvas, video, onError, youtube, economical, weights,
-                        active.compactNeural || powerTier > 0);
+                        active.compactNeural || powerTier > 0 || portableGpu);
             }
             if (!valid()) { backend.destroy(); return; }
             active.canvas = canvas;
@@ -485,6 +540,9 @@ async function prepareBackend(active, first) {
                         + webGlNeuralFailure;
                 }
             }
+            if (kind !== 'flyhigh' && active.flyHighFailure) {
+                active.status = 'FlyHigh недоступен · ' + active.flyHighFailure;
+            }
             return;
         } catch (error) {
             if (!valid()) return;
@@ -493,6 +551,7 @@ async function prepareBackend(active, first) {
                 return;
             }
             if (kind === 'neural') neuralFailure = describeNeuralError(error);
+            if (kind === 'flyhigh') active.flyHighFailure = describeNeuralError(error);
             if (kind === 'neural-gl') webGlNeuralFailure = describeNeuralError(error);
         }
     }
@@ -503,7 +562,8 @@ function start(video, now) {
         video, width: video.videoWidth, height: video.videoHeight, source: video.currentSrc,
         attempt: 0, slot: 0, pairs: [], mediaTime: NaN, anchorWall: NaN,
         sampleStart: now, decoded: 0, drawn: 0, generated: 0, rafCount: 0, rafFps: null,
-        inputFps: null, outputFps: 0, generatedFps: 0, status: '',
+        inputFps: null, sourceFps: null, cadenceSamples: 0, sourceIntervals: [],
+        outputFps: 0, generatedFps: 0, status: '',
     };
     session = active;
     if (video.requestVideoFrameCallback) {
@@ -518,6 +578,17 @@ function decode(active, now, metadata) {
     const { video, backend } = active;
     active.callback = video.requestVideoFrameCallback((time, frame) => decode(active, time, frame));
     active.decoded++;
+    if (flyHigh) {
+        const elapsed = metadata.mediaTime - active.previousDecodedTime;
+        const frames = metadata.presentedFrames - active.previousDecodedFrame;
+        const fps = frames / elapsed;
+        if (frames >= 1 && frames <= 4 && elapsed > 0 && elapsed <= 0.25
+            && fps >= 10 && fps <= 180 && active.sourceIntervals.length < 96) {
+            active.sourceIntervals.push(fps);
+        }
+        active.previousDecodedTime = metadata.mediaTime;
+        active.previousDecodedFrame = metadata.presentedFrames;
+    }
     if (!backend || !needsGeneration(active) || processingAd(active)) return;
     if (video.videoWidth !== active.width || video.videoHeight !== active.height
         || video.currentSrc !== active.source || video.seeking || document.hidden) {
@@ -525,7 +596,11 @@ function decode(active, now, metadata) {
         return;
     }
     try {
-        bufferFrame(active, now, metadata);
+        if (backend.receiveFrame) {
+            backend.receiveFrame(metadata).catch(error => {
+                if (active.backend === backend) fallback(active, active.kind, error);
+            });
+        } else bufferFrame(active, now, metadata);
     } catch (error) {
         fallback(active, active.kind, error);
     }
@@ -597,6 +672,24 @@ function position(active) {
 
 function render(active, now) {
     const { canvas, pairs, video, backend } = active;
+    if (backend.presentFrame) {
+        if (document.fullscreenElement === video) { hideCanvas(active); return; }
+        if (!active.visible || now - active.positionCheckedAt >= 100
+            || active.positionFullscreen !== document.fullscreenElement || active.positionTheater !== theater) {
+            if (!position(active)) { hideCanvas(active); return; }
+            active.positionCheckedAt = now;
+            active.positionFullscreen = document.fullscreenElement;
+            active.positionTheater = theater;
+        }
+        const frame = backend.presentFrame(now);
+        if (frame) {
+            revealCanvas(active);
+            active.lastDrawAt = now;
+            active.drawn++;
+            if (frame === 'generated') active.generated++;
+        } else if (active.visible && now - active.lastDrawAt > 250) hideCanvas(active);
+        return;
+    }
     if (video.seeking || !pairs.length || document.fullscreenElement === video) {
         hideCanvas(active);
         return;
@@ -604,7 +697,14 @@ function render(active, now) {
     if (active.visible && now - active.lastDrawAt > 250) hideCanvas(active);
     if ((active.pendingDraws ?? 0) >= 2) return;
     // Plan for the upcoming refresh. Decoding may finish before or after this callback.
-    const wallTime = now + 0.25 * (active.rafFps ? 1000 / active.rafFps : 1000 / targetFps);
+    const delta = now - active.lastRenderCallback;
+    if (delta > 0 && delta < 50) {
+        active.renderInterval = active.renderInterval == null ? delta
+            : active.renderInterval * 0.8 + delta * 0.2;
+    }
+    active.lastRenderCallback = now;
+    const refresh = active.renderInterval ? 1000 / active.renderInterval : active.rafFps || targetFps;
+    const wallTime = now + 250 / refresh;
     const rate = Math.abs(video.playbackRate) || 1;
     const clock = active.frameClock;
     if (rate !== clock.rate) { clearPair(active); return; }
@@ -616,7 +716,7 @@ function render(active, now) {
     // If WebView cannot reach the target, use its actual refresh timestamps.
     // Snap only when intentionally limiting a faster display.
     const mediaTime = active.mediaTime + (wallTime - active.anchorWall - clock.delay) * rate / 1000;
-    const sampleTime = active.rafFps > targetFps * 1.1
+    const sampleTime = refresh > targetFps * 1.1
         ? Math.floor(mediaTime * frequency + 0.001) / frequency : mediaTime;
     if (sampleTime <= (active.lastSampleTime ?? -Infinity)) return;
     while (pairs.length > 1 && pairs[1].start <= sampleTime + 0.00001) pairs.shift();
@@ -627,9 +727,9 @@ function render(active, now) {
         : fraction <= 0.09 || pair.skippedSourceFrame ? 0 : fraction;
     // At 2x, present an original and one midpoint even when the display
     // callback is offset from the source cadence. Model inference is per midpoint.
-    const displayRate = Math.min(targetFps, active.rafFps || targetFps);
+    const displayRate = Math.min(targetFps, refresh);
     const drawsPerPair = pair.length * displayRate / rate;
-    if ((active.kind === 'neural' || active.kind === 'neural-gl')
+    if ((active.kind === 'neural' || active.kind === 'neural-gl' || backend.fast)
         && !pair.skippedSourceFrame && Math.abs(drawsPerPair - 2) < 0.12) {
         phase = Math.round(Math.min(1, fraction) * 2) / 2;
         if (phase === 0.5 && active.lastMidpoint === pair && active.visible) return;
@@ -654,16 +754,7 @@ function render(active, now) {
     }
     const completion = backend.draw(pair, phase, !youtube || Boolean(theater || document.fullscreenElement));
     if (completion === false) return;
-    if (!active.visible) {
-        const style = video.style;
-        active.originalOpacity = {
-            value: style.getPropertyValue('opacity'),
-            priority: style.getPropertyPriority('opacity'),
-        };
-        canvas.style.setProperty('visibility', 'visible', 'important');
-        style.setProperty('opacity', '0.01', 'important');
-    }
-    active.visible = true;
+    revealCanvas(active);
     active.lastDrawAt = now;
     active.lastSampleTime = sampleTime;
     active.lastAnchor = anchor;
@@ -679,16 +770,69 @@ function render(active, now) {
     } else counted();
 }
 
+function revealCanvas(active) {
+    if (active.visible) return;
+    const style = active.video.style;
+    active.originalOpacity = {
+        value: style.getPropertyValue('opacity'),
+        priority: style.getPropertyPriority('opacity'),
+    };
+    active.canvas.style.setProperty('visibility', 'visible', 'important');
+    style.setProperty('opacity', '0.01', 'important');
+    active.visible = true;
+}
+
+function useFlyHighCadence(active) {
+    const sourceFps = active.sourceFps ?? active.inputFps;
+    return animeSmoothing && sourceFps != null && sourceFps <= 31;
+}
+
 function sample(active, now) {
     const seconds = (now - active.sampleStart) / 1000;
     if (seconds < 1.5) return;
     active.inputFps = active.video.requestVideoFrameCallback ? Math.round(active.decoded / seconds) : null;
+    if (active.sourceIntervals?.length >= 6) {
+        active.sourceIntervals.sort((a, b) => a - b);
+        // Host callbacks can miss 60 FPS frames when loaded. A faster stable
+        // interval distinguishes that case from a genuinely 24–30 FPS video.
+        active.sourceFps = Math.round(active.sourceIntervals[Math.floor(active.sourceIntervals.length * 0.75)]);
+    }
+    if (active.sourceIntervals) active.sourceIntervals.length = 0;
+    const accepted = active.backend?.takeAcceptedFrames?.();
+    active.engineInputFps = accepted == null ? null : Math.round(accepted / seconds);
     active.outputFps = Math.round(active.drawn / seconds);
     active.generatedFps = Math.round(active.generated / seconds);
     active.rafFps = active.rafCount ? Math.round(active.rafCount / seconds) : null;
     active.decoded = active.drawn = active.generated = active.rafCount = 0;
     active.sampleStart = now;
+    if (active.kind === 'flyhigh' && active.backend
+        && active.backend.cadence !== useFlyHighCadence(active)) {
+        active.cadenceSamples = (active.cadenceSamples ?? 0) + 1;
+        if (active.cadenceSamples >= 2) {
+            active.cadenceSamples = 0;
+            discardBackend(active);
+            prepareBackend(active, 'flyhigh');
+            return;
+        }
+    } else active.cadenceSamples = 0;
     const affordable = Math.min(targetFps, active.rafFps);
+    if (active.kind === 'flyhigh' && active.backend?.fast && active.visible) {
+        const queue = active.backend.queueMilliseconds();
+        const gpuBehind = queue != null && queue > (1000 / targetFps) * 2;
+        const cadence = active.backend.cadence;
+        const missedTarget = affordable >= (cadence ? 58 : 75) && active.outputFps < affordable * 0.88;
+        const missedRefresh = gpuBehind && active.rafFps < targetFps * 0.88;
+        const canReduce = active.flyHighLevel < 2;
+        const animeStall = cadence && active.outputFps < Math.min(55, affordable * 0.9);
+        const overloaded = canReduce ? missedTarget || missedRefresh : animeStall;
+        active.slowSamples = active.generatedFps > 0 && overloaded ? active.slowSamples + 1 : 0;
+        if (active.slowSamples >= (cadence ? 2 : 3)) {
+            if (canReduce) active.flyHighLevel++;
+            discardBackend(active);
+            prepareBackend(active, canReduce ? 'flyhigh' : 'motion');
+            return;
+        }
+    }
     if ((active.kind === 'neural' || active.kind === 'neural-gl') && active.visible && affordable > 0) {
         active.slowSamples = active.outputFps < affordable * 0.78 ? (active.slowSamples ?? 0) + 1 : 0;
         if (active.slowSamples >= 3) {
@@ -744,8 +888,10 @@ function tick(now) {
     const active = session;
     if (isPlaying(active)) {
         const generate = needsGeneration(active);
-        if (generate && active.video.requestVideoFrameCallback && !active.tried && !processingAd(active)) {
+        if (generate && active.video.requestVideoFrameCallback && !active.tried && !processingAd(active)
+            && (!flyHigh || active.inputFps != null)) {
             prepareBackend(active, compatibilityOnly || active.neuralSlow ? 'motion'
+                : flyHigh ? active.flyHighFailure ? (portableGpu || useFlyHighCadence(active) ? 'motion' : 'neural-gl') : 'flyhigh'
                 : neuralFailure || powerTier > 0 ? 'neural-gl' : 'neural');
         }
         if (!generate && active.tried) {
@@ -753,8 +899,13 @@ function tick(now) {
             active.tried = false;
         }
         if ((!generate || processingAd(active)) && active.backend) {
-            if (active.pairs.length || active.visible) clearPair(active);
+            if (!active.bypassing) {
+                try { clearPair(active); }
+                catch (error) { fallback(active, active.kind, error); }
+                active.bypassing = true;
+            }
         } else if (generate && active.backend) {
+            active.bypassing = false;
             try { render(active, now); }
             catch (error) { fallback(active, active.kind, error); }
         }
@@ -769,7 +920,8 @@ function tick(now) {
         if (active.playing) {
             active.playing = false;
             active.idleSince = now;
-            clearPair(active);
+            try { clearPair(active); }
+            catch (error) { fallback(active, active.kind, error); }
             active.inputFps = active.rafFps = null;
             active.outputFps = active.generatedFps = 0;
         }
@@ -812,13 +964,17 @@ window.framegenAndroid = {
         window.removeEventListener('pagehide', stop);
         delete window.framegenAndroid;
     },
-    configure(fps, compat, ads, detail = 0, tier = 0) {
+    configure(fps, compat, ads, detail = 0, tier = 0, fly = false, anime = true, portable = false) {
         if (![0, 60, 90, 120, 144].includes(fps)) return;
         const switching = compatibilityOnly !== compat || quality !== detail || powerTier !== tier
+            || flyHigh !== fly || (fly && animeSmoothing !== anime) || portableGpu !== portable
             || Boolean(fps) !== Boolean(targetFps);
         const targetChanged = targetFps !== fps;
         if (compatibilityOnly && !compat) neuralFailure = webGlNeuralFailure = '';
         compatibilityOnly = compat;
+        flyHigh = fly;
+        animeSmoothing = anime;
+        portableGpu = portable;
         quality = detail;
         powerTier = tier;
         targetFps = fps;
@@ -828,13 +984,20 @@ window.framegenAndroid = {
             filterAds = ads;
             updateAdFilter();
         }
-        if (session && switching) {
+        if (session && (switching || (fly && targetChanged))) {
             discardBackend(session);
             session.tried = false;
             session.status = '';
             session.reducedResolution = false;
             session.compactNeural = false;
             session.neuralSlow = false;
+            session.flyHighFailure = '';
+            session.flyHighPortable = false;
+            session.flyHighCanvasCapture = false;
+            session.flyHighLevel = 0;
+            session.sourceFps = null;
+            session.sourceIntervals.length = 0;
+            session.cadenceSamples = 0;
             session.slowSamples = 0;
         } else if (session && targetChanged) {
             if (session.neuralSlow) {
@@ -861,6 +1024,8 @@ window.framegenAndroid = {
             queueMs: running ? active.backend?.queueMilliseconds?.() ?? null : null,
             gpuBudgetPercent: gpuMs == null || !active.outputFps ? null : Math.round(gpuMs * active.outputFps / 10),
             input: active?.inputFps ?? -1,
+            sourceFps: active?.sourceFps ?? -1,
+            engineInputFps: active?.engineInputFps ?? -1,
             output: active?.inputFps != null && active?.backend ? active.outputFps : -1,
             generated: active?.inputFps != null && active?.backend ? active.generatedFps : -1,
             renderHz: active?.rafFps ?? -1,
@@ -868,8 +1033,14 @@ window.framegenAndroid = {
             sourceHeight: active?.height ?? 0,
             renderWidth: active?.canvas?.width ?? 0,
             renderHeight: active?.canvas?.height ?? 0,
+            modelWidth: active?.backend?.workWidth ?? 0,
+            modelHeight: active?.backend?.workHeight ?? 0,
+            captureMode: active?.backend?.captureMode?.() ?? '',
             backend: active?.backend?.label ?? '',
-            neuralActive: running && (active.kind === 'neural' || active.kind === 'neural-gl'),
+            neuralActive: running && (active.kind === 'flyhigh' || active.kind === 'neural' || active.kind === 'neural-gl'),
+            flyHighActive: running && active.kind === 'flyhigh',
+            flyHighFast: running && active.kind === 'flyhigh' && active.backend.fast,
+            animeCadenceActive: running && active.kind === 'flyhigh' && active.backend.cadence,
             status: !active ? 'Запусти видео' : active.video.paused || active.video.ended
                 ? 'Пауза' : active.status || (targetFps && active.inputFps == null ? 'Измеряю FPS…'
                     : active.reducedResolution ? 'Разрешение FG снижено для стабильности' : ''),

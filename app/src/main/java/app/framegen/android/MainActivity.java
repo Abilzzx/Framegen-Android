@@ -1,6 +1,7 @@
 package app.framegen.android;
 
 import android.app.Activity;
+import android.animation.ValueAnimator;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -80,6 +81,10 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private static final int TEXT = 0xffeff5fd;
     private static final int MUTED = 0xffaebdce;
     private static final int ACCENT = 0xffa6dcff;
+    private static final int GLASS_ACCENT = 0xffa9f5d6;
+    private static final int ENGINE_AUTO = 0;
+    private static final int ENGINE_RT = 1;
+    private static final int ENGINE_FLYHIGH = 2;
     private static final List<String> AD_HOSTS = Arrays.asList(
             "doubleclick.net", "googlesyndication.com", "adservice.google.com",
             "googleadservices.com", "2mdn.net", "adnxs.com", "taboola.com", "outbrain.com");
@@ -97,6 +102,9 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private ImageButton backAction;
     private ProgressBar pageProgress;
     private LinearLayout navigation;
+    private FrameLayout browserContent;
+    private boolean keyboardVisible;
+    private int navigationInset;
     private PopupWindow browserPanel;
     private TextView panelStats;
     private String detailedStats = "Запусти видео";
@@ -106,8 +114,9 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private TextView fullscreenDetails;
     private String compactGpu = "GPU —";
     private Button fpsButton;
+    private Button fgToggle;
     private TextView fullscreenToggle;
-    private int lastTargetFps = 120;
+    private int lastTargetFps = 60;
     private int originalCutoutMode;
     private int modeRevision;
     private LinearLayout toolbar;
@@ -131,7 +140,10 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private boolean ecoMode;
     private boolean videoPlaying;
     private int requestedRefresh = -1;
-    private boolean allowNeural;
+    private int engineMode;
+    private boolean animeSmoothing;
+    private boolean browserAnimations;
+    private boolean portableGpu;
     private boolean backgroundAudio;
     private boolean checkingBackgroundAudio;
     private int silentAudioChecks;
@@ -182,7 +194,8 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         root.addView(layout);
         root.setBackgroundColor(BACKGROUND);
         getWindow().setStatusBarColor(BACKGROUND);
-        getWindow().setNavigationBarColor(BACKGROUND);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarContrastEnforced(false);
         originalCutoutMode = getWindow().getAttributes().layoutInDisplayCutoutMode;
         powerManager = getSystemService(PowerManager.class);
         setContentView(root);
@@ -191,7 +204,19 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
                 android.graphics.Insets bars = insets.getInsets(
                         WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                 if (fullscreenBar == null) {
-                    view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                    navigationInset = bars.bottom;
+                    int keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom;
+                    keyboardVisible = keyboard > 0;
+                    view.setPadding(bars.left, bars.top, bars.right, keyboard);
+                    if (navigation != null) {
+                        FrameLayout.LayoutParams dock = (FrameLayout.LayoutParams) navigation.getLayoutParams();
+                        if (dock.bottomMargin != dp(7) + navigationInset) {
+                            dock.bottomMargin = dp(7) + navigationInset;
+                            navigation.setLayoutParams(dock);
+                        }
+                        navigation.setVisibility(keyboardVisible || theater ? View.GONE : View.VISIBLE);
+                        updatePageBottomMargin();
+                    }
                 } else {
                     view.setPadding(0, 0, 0, 0);
                     android.graphics.Insets cutout = insets.getInsetsIgnoringVisibility(
@@ -225,6 +250,13 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
 
         try {
             String modelCode = readAsset("framegen/rt.js").replaceAll("(?m)^export ", "");
+            // Keep the vendor files intact. Inject a scoped classic-script wrapper so that
+            // page rules on script URLs do not control where the app loads its bundled code.
+            String flyHigh = classicScript(readAsset("flyhigh/flyhigh_web.js")
+                    .replace("export { initSync, __wbg_init as default };", "")
+                    .replace("new URL('flyhigh_web_bg.wasm', import.meta.url)",
+                            "undefined"));
+            String adapters = classicScript(readAsset("flyhigh/adapters.js"));
             runtime = "(() => {\n" + readAsset("web-players.js")
                     + "\ninstallPlayerManager(window, function(window) {\n"
                     + "const {document, location, navigator, performance} = window;\n"
@@ -233,9 +265,14 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
                     + "const cancelAnimationFrame = window.cancelAnimationFrame.bind(window);\n"
                     + "const setTimeout = window.setTimeout.bind(window), clearTimeout = window.clearTimeout.bind(window);\n"
                     + "const getComputedStyle = window.getComputedStyle.bind(window);\n"
-                    + "const {MutationObserver, GPUTextureUsage} = window;\n"
+                    + "const {MutationObserver, GPUTextureUsage, GPUBufferUsage} = window;\n"
+                    + "const flyHighBindings = (() => {\n" + flyHigh
+                    + "\nreturn { FhEngine, FhPacer, init: __wbg_init };\n})();\n"
+                    + "const flyHighAdapters = (() => {\n" + adapters
+                    + "\nreturn { VideoSource, CanvasPresenter };\n})();\n"
                     + modelCode + "\n" + readAsset("compatibility.js")
                     + "\n" + readAsset("framegen/neural-gl.js")
+                    + "\n" + readAsset("flyhigh-player.js")
                     + "\n" + readAsset("interpolation.js") + "\nreturn window.framegenAndroid;\n});\n})();";
             youtubeFilter = readAsset("youtube-filter.js");
         } catch (IOException error) {
@@ -243,20 +280,34 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         }
 
         quality = getPreferences(MODE_PRIVATE).getInt("quality", 0);
-        allowNeural = getPreferences(MODE_PRIVATE).getBoolean("allowNeural", false);
+        engineMode = getPreferences(MODE_PRIVATE).getInt("engineMode",
+                getPreferences(MODE_PRIVATE).getBoolean("allowNeural", false) ? ENGINE_RT : ENGINE_AUTO);
+        animeSmoothing = getPreferences(MODE_PRIVATE).getBoolean("animeSmoothing", true);
+        browserAnimations = getPreferences(MODE_PRIVATE).getBoolean("browserAnimations", true);
+        lastTargetFps = getPreferences(MODE_PRIVATE).getInt("lastTargetFps", 60);
+        String soc = android.os.Build.VERSION.SDK_INT >= 31
+                ? android.os.Build.SOC_MANUFACTURER + " " + android.os.Build.SOC_MODEL : "";
+        portableGpu = (soc + " " + android.os.Build.HARDWARE + " " + android.os.Build.BOARD)
+                .toLowerCase(java.util.Locale.ROOT).matches(".*(?:mediatek|dimensity|\\bmt\\d{4}).*");
         ecoMode = getPreferences(MODE_PRIVATE).getBoolean("ecoMode", false);
         backgroundAudio = getPreferences(MODE_PRIVATE).getBoolean("backgroundAudio", false);
         blockAds = getPreferences(MODE_PRIVATE).getBoolean("blockAds", true);
         skipSponsors = getPreferences(MODE_PRIVATE).getBoolean("skipSponsors", false);
         createAddressBar();
 
+        browserContent = new FrameLayout(this);
+        layout.addView(browserContent, new LinearLayout.LayoutParams(-1, 0, 1));
         pages = new FrameLayout(this);
-        layout.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
+        browserContent.addView(pages, new FrameLayout.LayoutParams(-1, -1));
         createNavigationBar();
         layout.setFocusableInTouchMode(true);
         layout.requestFocus();
         originalDisplayMode = getWindow().getAttributes().preferredDisplayModeId;
         restoreTabs(state);
+    }
+
+    private static String classicScript(String module) {
+        return module.replaceAll("(?m)^export ", "");
     }
 
     private int dp(int value) {
@@ -343,6 +394,11 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         showStats(null);
         if (load) web.loadUrl(tab.url);
         else if (tab.pageReady) setMode();
+        if (!load && browserAnimations && ValueAnimator.areAnimatorsEnabled()) {
+            web.animate().cancel();
+            web.setAlpha(0.78f);
+            web.animate().alpha(1f).setDuration(170).start();
+        }
     }
 
     private void closeTab(BrowserTab tab) {
@@ -406,6 +462,8 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private void showStats(org.json.JSONObject stats) {
         if (stats != null && stats.optInt("configuredFps", -1) != effectiveFps) stats = null;
         String source = fpsText(stats, "input");
+        String sourceRate = fpsText(stats, "sourceFps");
+        String engineInput = fpsText(stats, "engineInputFps");
         String output = effectiveFps == 0 ? "—" : fpsText(stats, "output");
         String generated = effectiveFps == 0 ? "—" : fpsText(stats, "generated");
         String renderer = fpsText(stats, "renderHz");
@@ -424,19 +482,18 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         String state = targetFps == 0 ? "FG выключен" : effectiveFps == 0 ? "FG на паузе из-за нагрева"
                 : bypassed ? "Исходной частоты достаточно" : running ? "FG активен" : "FG в ожидании";
         String shownFps = running ? output : source;
-        if (fpsButton != null) setTextIfChanged(fpsButton,
-                targetFps == 0 ? "FG выкл." : "FG " + targetFps
-                        + (targetFps != effectiveFps ? " → " + effectiveFps
-                            : running && !"—".equals(output) ? " · " + output : ""));
+        if (fpsButton != null) setTextIfChanged(fpsButton, (targetFps == 0 ? lastTargetFps : targetFps) + " FPS");
         String backend = stats == null ? "" : oneLine(stats.optString("backend"), 34);
         String note = stats == null ? "Запусти видео" : oneLine(stats.optString("status"), 155);
         int width = stats == null ? 0 : stats.optInt("sourceWidth");
-        if (playing && effectiveFps > 0 && allowNeural && powerTier == 2 && !backend.isEmpty()) {
+        if (playing && effectiveFps > 0 && engineMode != ENGINE_AUTO && powerTier == 2 && !backend.isEmpty()) {
             note = "ИИ на паузе · энергосбережение или нагрев";
         }
         int height = stats == null ? 0 : stats.optInt("sourceHeight");
         int renderWidth = stats == null ? 0 : stats.optInt("renderWidth");
         int renderHeight = stats == null ? 0 : stats.optInt("renderHeight");
+        int modelWidth = stats == null ? 0 : stats.optInt("modelWidth");
+        int modelHeight = stats == null ? 0 : stats.optInt("modelHeight");
         String gpuDetails = gpu.isEmpty() ? "Общая нагрузка GPU недоступна" : gpu + " · общая нагрузка";
         if (!fgBudget.isEmpty()) gpuDetails += " · " + fgBudget;
         String description = state + " · " + gpuDetails
@@ -449,20 +506,30 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         if (playing && refresh + 5 < effectiveFps) {
             description += "\nAndroid держит " + refresh + " Гц. Проверь режим экрана для Framegen и энергосбережение.";
         }
+        if (!"—".equals(sourceRate) && !sourceRate.equals(source)) {
+            description += "\nИсходник ≈" + sourceRate + " FPS · WebView передал " + source;
+        }
+        if (running && !"—".equals(engineInput)) description += "\nFlyHigh принял " + engineInput + " кадр/с";
         if (width > 0 && height > 0 && width <= 16384 && height <= 16384) {
             description += "\nИсточник " + width + "×" + height;
             if (renderWidth > 0 && renderHeight > 0 && renderWidth <= 16384 && renderHeight <= 16384) {
-                description += " · FG " + renderWidth + "×" + renderHeight;
+                description += " · вывод " + renderWidth + "×" + renderHeight;
+            }
+            if (modelWidth > 0 && modelHeight > 0 && modelWidth <= 16384 && modelHeight <= 16384) {
+                description += "\nПромежуточные " + modelWidth + "×" + modelHeight;
+                if ("Canvas".equals(stats.optString("captureMode"))) description += " · захват Canvas";
             }
         }
         compactStats = shownFps + " FPS";
         compactGpu = gpu.isEmpty() ? "GPU —" : gpu;
         String detailLine = backend + (note.isEmpty() ? "" : (backend.isEmpty() ? "" : " · ") + note);
+        if (stats != null && stats.optBoolean("animeCadenceActive")) detailLine += " · плавность аниме";
+        if (stats != null && stats.optBoolean("flyHighFast")) detailLine += " · быстрый режим";
         detailedStats = "Видео " + source + " FPS  ·  FG " + output + " FPS  ·  +" + generated
                 + "\n\n" + description + (detailLine.isEmpty() ? "" : "\n" + detailLine);
-        if (effectiveFps > 0 && allowNeural && (stats == null || !stats.optBoolean("neuralActive"))) {
-            if (backend.isEmpty()) detailedStats += "\nДвижок выбран: ИИ";
-            else detailedStats += "\nДвижок выбран: ИИ · сейчас ИИ не активен";
+        if (effectiveFps > 0 && engineMode != ENGINE_AUTO && (stats == null
+                || !stats.optBoolean(engineMode == ENGINE_FLYHIGH ? "flyHighActive" : "neuralActive"))) {
+            detailedStats += "\nВыбран " + engineLabel() + (backend.isEmpty() ? "" : " · работает запасной режим");
         }
         if (panelStats != null) setTextIfChanged(panelStats, detailedStats);
         if (fullscreenHud != null) {
@@ -660,7 +727,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
 
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackground(rounded(PANEL, 22));
+        bar.setBackground(glassSurface(24));
         LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(-1, dp(44));
         barParams.setMargins(dp(12), dp(5), dp(12), dp(5));
         toolbar.addView(bar, barParams);
@@ -712,36 +779,54 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
 
     private void createNavigationBar() {
         navigation = new LinearLayout(this);
-        navigation.setBackgroundColor(CHROME);
+        GradientDrawable glass = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xb5465662, 0xb629343d, 0xd61a232b});
+        glass.setCornerRadius(dp(29));
+        glass.setStroke(dp(1), 0x63e7f5ff);
+        navigation.setBackground(glass);
         navigation.setGravity(Gravity.CENTER_VERTICAL);
-        navigation.setPadding(dp(6), 0, dp(6), 0);
-        layout.addView(navigation, new LinearLayout.LayoutParams(-1, dp(52)));
+        navigation.setPadding(dp(4), dp(3), dp(4), dp(3));
+        FrameLayout.LayoutParams dock = new FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM);
+        dock.setMargins(dp(10), 0, dp(10), dp(7) + navigationInset);
+        browserContent.addView(navigation, dock);
         backAction = addIcon(navigation, BrowserIcon.BACK, "Назад", () -> {
             leaveAddress();
             if (web.canGoBack()) web.goBack();
         });
         addIcon(navigation, BrowserIcon.HOME, "Главная и локальное видео", () -> openPage(HOME));
-        fpsButton = new Button(this);
-        fpsButton.setAllCaps(false);
-        fpsButton.setTextSize(13);
-        fpsButton.setSingleLine(true);
-        fpsButton.setEllipsize(TextUtils.TruncateAt.END);
-        fpsButton.setPadding(dp(4), 0, dp(4), 0);
-        fpsButton.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        LinearLayout.LayoutParams fgParams = new LinearLayout.LayoutParams(0, dp(44), 1);
-        fgParams.setMargins(dp(4), 0, dp(4), 0);
-        navigation.addView(fpsButton, fgParams);
+        fgToggle = addDockChip("FG", 1.12f,
+                () -> changeTarget(targetFps == 0 ? lastTargetFps : 0));
+        fgToggle.setOnLongClickListener(view -> { showEnginePanel(); return true; });
+        fpsButton = addDockChip(lastTargetFps + " FPS", 1.36f, this::showFpsOptions);
+        fpsButton.setContentDescription("Выбрать частоту генерации кадров");
         styleFpsButton();
-        fpsButton.setOnClickListener(view -> {
-            leaveAddress();
-            changeTarget(targetFps == 0 ? 60 : targetFps == 60 ? 120 : targetFps == 120 ? 144 : 0);
-        });
         fpsButton.setOnLongClickListener(view -> { showStatsPanel(); return true; });
         addIcon(navigation, BrowserIcon.STATS, "FPS и нагрузка GPU", this::showStatsPanel);
         tabsAction = addIcon(navigation, BrowserIcon.TABS, "Вкладки", this::showTabsPanel);
         tabsAction.setOnLongClickListener(view -> { newTab(HOME); return true; });
         addIcon(navigation, BrowserIcon.MORE, "Меню браузера", this::showBrowserMenu);
         updateNavigation();
+    }
+
+    private Button addDockChip(String text, float weight, Runnable action) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setAllCaps(false);
+        button.setTextSize(12);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setSingleLine(true);
+        button.setEllipsize(TextUtils.TruncateAt.END);
+        button.setPadding(dp(2), 0, dp(2), 0);
+        button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        button.setStateListAnimator(null);
+        button.setOnClickListener(view -> {
+            leaveAddress();
+            action.run();
+            animateDockTap(button);
+        });
+        navigation.addView(button, new LinearLayout.LayoutParams(0, dp(46), weight));
+        return button;
     }
 
     private ImageButton addIcon(LinearLayout parent, BrowserIcon icon, String label, Runnable action) {
@@ -752,8 +837,12 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         button.setBackground(touchBackground(Color.TRANSPARENT, 20));
         button.setContentDescription(label);
         button.setTooltipText(label);
-        button.setOnClickListener(view -> action.run());
-        parent.addView(button, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        button.setOnClickListener(view -> {
+            action.run();
+            if (parent == navigation) animateDockTap(button);
+        });
+        parent.addView(button, parent == navigation ? new LinearLayout.LayoutParams(0, dp(46), 1)
+                : new LinearLayout.LayoutParams(dp(44), dp(44)));
         return button;
     }
 
@@ -765,8 +854,68 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     }
 
     private void styleFpsButton() {
-        fpsButton.setTextColor(targetFps > 0 ? ACCENT : MUTED);
-        fpsButton.setBackground(touchBackground(targetFps > 0 ? 0xff1c344b : PANEL, 20));
+        boolean enabled = targetFps > 0;
+        fgToggle.setTextColor(enabled ? GLASS_ACCENT : MUTED);
+        fgToggle.setBackground(touchBackground(enabled ? 0xb92a5144 : 0x24ffffff, 23));
+        fgToggle.setContentDescription(enabled ? "Выключить генерацию кадров" : "Включить генерацию кадров");
+        fgToggle.setTooltipText(fgToggle.getContentDescription());
+        fgToggle.setSelected(enabled);
+        fpsButton.setTextColor(TEXT);
+        fpsButton.setBackground(touchBackground(Color.TRANSPARENT, 23));
+    }
+
+    private void animateDockTap(View view) {
+        if (!browserAnimations || !ValueAnimator.areAnimatorsEnabled()) return;
+        view.animate().cancel();
+        view.setScaleX(0.91f);
+        view.setScaleY(0.91f);
+        view.animate().scaleX(1f).scaleY(1f).setDuration(210)
+                .setInterpolator(new android.view.animation.OvershootInterpolator(1.6f)).start();
+    }
+
+    private GradientDrawable glassSurface(int radius) {
+        GradientDrawable background = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xff39434c, 0xff29333c, 0xff222c34});
+        background.setCornerRadius(dp(radius));
+        background.setStroke(dp(1), 0x43d9ecf5);
+        return background;
+    }
+
+    private void showFpsOptions() {
+        LinearLayout content = panelContent("Частота генерации");
+        int maximum = supportedFgRate();
+        for (int fps : new int[]{60, 90, 120, 144}) {
+            if (fps <= maximum) menuRow(content, fps + " FPS", lastTargetFps == fps ? "✓" : "",
+                    () -> changeTarget(fps));
+        }
+        showPanel(content);
+    }
+
+    private String engineLabel() {
+        if (engineMode == ENGINE_FLYHIGH) return "FlyHigh";
+        return engineMode == ENGINE_RT ? "RT-v7s" : "Авто";
+    }
+
+    private void showEnginePanel() {
+        LinearLayout content = panelContent("Движок генерации");
+        addEngineOption(content, ENGINE_AUTO, "Авто · совместимость");
+        addEngineOption(content, ENGINE_RT, "RT-v7s");
+        addEngineOption(content, ENGINE_FLYHIGH, "FlyHigh · экспериментальный");
+        menuSetting(content, "Плавность аниме в FlyHigh", () -> animeSmoothing ? "Вкл." : "Выкл.", () -> {
+            animeSmoothing = !animeSmoothing;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("animeSmoothing", animeSmoothing).apply();
+            setMode();
+        });
+        showPanel(content);
+    }
+
+    private void addEngineOption(LinearLayout content, int engine, String label) {
+        menuRow(content, label, engineMode == engine ? "✓" : "", () -> {
+            engineMode = engine;
+            getPreferences(MODE_PRIVATE).edit().putInt("engineMode", engineMode).apply();
+            setMode();
+            showStats(null);
+        });
     }
 
     private Drawable touchBackground(int color, int radius) {
@@ -776,8 +925,20 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
 
     private void updateAddress(String url) {
         if (url != null) currentUrl = url;
+        updatePageBottomMargin();
         if (!address.hasFocus()) showAddress();
         updateNavigation();
+    }
+
+    private void updatePageBottomMargin() {
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) pages.getLayoutParams();
+        // YouTube has its own fixed tab bar. Keep both rows independently tappable.
+        int margin = isYoutubePage() && !keyboardVisible && !theater
+                ? dp(63) + navigationInset : 0;
+        if (params.bottomMargin != margin) {
+            params.bottomMargin = margin;
+            pages.setLayoutParams(params);
+        }
     }
 
     private void showAddress() {
@@ -848,11 +1009,10 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
             getPreferences(MODE_PRIVATE).edit().putInt("quality", quality).apply();
             setMode();
         });
-        menuSetting(content, "Движок", () -> allowNeural ? "ИИ" : "Авто", () -> {
-            allowNeural = !allowNeural;
-            getPreferences(MODE_PRIVATE).edit().putBoolean("allowNeural", allowNeural).apply();
-            setMode();
-            showStats(null);
+        menuRow(content, "Движок", engineLabel() + " ›", this::showEnginePanel);
+        menuSetting(content, "Анимации интерфейса", () -> browserAnimations ? "Вкл." : "Выкл.", () -> {
+            browserAnimations = !browserAnimations;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("browserAnimations", browserAnimations).apply();
         });
         menuSetting(content, "Энергосбережение", () -> ecoMode ? "Эко" : "Авто", () -> {
             ecoMode = !ecoMode;
@@ -902,11 +1062,11 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private void showHelp() {
         LinearLayout content = panelContent("Помощь");
         addPanelHeading(content, "Как включить генерацию");
-        addHelpText(content, "Запусти видео и нажми FG внизу, чтобы выбрать 60, 120 или 144 FPS. Кнопка с графиком показывает исходный и итоговый FPS, частоту экрана и данные GPU.");
+        addHelpText(content, "Кнопка FG включает и выключает генерацию. Частота выбирается рядом. Удержи FG, чтобы открыть выбор движка. Кнопка с графиком показывает FPS, частоту экрана и данные GPU.");
         addPanelHeading(content, "Совместимость");
         String chip = android.os.Build.VERSION.SDK_INT >= 31 ? android.os.Build.SOC_MODEL : "";
         String device = chip.isEmpty() || "unknown".equals(chip) ? "" : "Чип этого устройства: " + chip + ". ";
-        addHelpText(content, device + "Приложение работает на Android 10+. «Авто» использует алгоритм движения WebGL2. «ИИ» запускает нейросеть через WebGPU или WebGL2. Скорость зависит от GPU, WebView, нагрева и частоты экрана.");
+        addHelpText(content, device + "«Авто» использует WebGL2, RT-v7s работает через WebGPU или WebGL2, FlyHigh использует WebGPU и WebAssembly. Фактический движок и причина переключения видны в статистике.");
         addPanelHeading(content, "Нагрузка и батарея");
         addHelpText(content, "GPU строит промежуточные кадры, видеодекодер обрабатывает исходное видео, а CPU обслуживает страницу и плеер. Для меньшего расхода заряда выбери «Эко» и «Баланс». GPU % доступен на устройствах, где прошивка открывает счётчик.");
         addPanelHeading(content, "Фоновый звук");
@@ -1015,7 +1175,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private void showPanel(LinearLayout content) {
         dismissPanel();
         int width = Math.min(dp(356), root.getWidth() - root.getPaddingLeft() - root.getPaddingRight() - dp(16));
-        int bottom = root.getPaddingBottom() + navigation.getHeight() + dp(7);
+        int bottom = root.getPaddingBottom() + navigationInset + navigation.getHeight() + dp(14);
         int available = root.getHeight() - root.getPaddingTop() - bottom - dp(10);
         if (width <= 0 || available <= 0) return;
         content.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
@@ -1023,7 +1183,8 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content);
         PopupWindow popup = new PopupWindow(scroll, width, Math.min(available, content.getMeasuredHeight()), true);
-        popup.setBackgroundDrawable(rounded(0xff1b2533, 17));
+        popup.setBackgroundDrawable(glassSurface(21));
+        popup.setAnimationStyle(0);
         popup.setElevation(dp(12));
         popup.setOutsideTouchable(true);
         popup.setOnDismissListener(() -> {
@@ -1035,6 +1196,11 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         int edge = root.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL
                 ? root.getPaddingLeft() : root.getPaddingRight();
         popup.showAtLocation(root, Gravity.BOTTOM | Gravity.END, edge + dp(8), bottom);
+        if (browserAnimations && ValueAnimator.areAnimatorsEnabled()) {
+            scroll.setAlpha(0f);
+            scroll.setTranslationY(dp(9));
+            scroll.animate().alpha(1).translationY(0).setDuration(190).start();
+        }
     }
 
     private void dismissPanel() {
@@ -1109,7 +1275,8 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         if (!observing || activeTab == null || !activeTab.pageReady) return;
         modeRevision++;
         web.evaluateJavascript("window.framegenPlayers?.configure(" + effectiveFps + ","
-                + (!allowNeural || powerTier == 2) + "," + blockAds + "," + quality + "," + powerTier + ")", null);
+                + (engineMode == ENGINE_AUTO || powerTier == 2) + "," + blockAds + "," + quality + "," + powerTier
+                + "," + (engineMode == ENGINE_FLYHIGH) + "," + animeSmoothing + "," + portableGpu + ")", null);
     }
 
     private void refreshPowerPolicy() {
@@ -1144,7 +1311,10 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
 
     private void changeTarget(int target) {
         targetFps = target;
-        if (target > 0) lastTargetFps = target;
+        if (target > 0 && target != lastTargetFps) {
+            lastTargetFps = target;
+            getPreferences(MODE_PRIVATE).edit().putInt("lastTargetFps", target).apply();
+        }
         styleFpsButton();
         updateFullscreenToggle();
         refreshPowerPolicy();
@@ -1277,6 +1447,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
                 return;
             }
             theater = true;
+            updatePageBottomMargin();
             toolbar.setVisibility(View.GONE);
             navigation.setVisibility(View.GONE);
             showFullscreenControls();
@@ -1379,7 +1550,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         web.setBackgroundColor(color);
         getWindow().getDecorView().setBackgroundColor(color);
         getWindow().setStatusBarColor(color);
-        getWindow().setNavigationBarColor(color);
+        getWindow().setNavigationBarColor(enabled ? color : Color.TRANSPARENT);
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             WindowManager.LayoutParams params = getWindow().getAttributes();
             params.layoutInDisplayCutoutMode = enabled
@@ -1490,6 +1661,15 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
             if ((MODEL_PREFIX + "weights.json").equals(path)) {
                 return asset("application/json", "framegen/rt_v7s.json");
             }
+            if (!request.isForMainFrame() && path != null && path.startsWith(MODEL_PREFIX + "flyhigh/")) {
+                switch (path.substring((MODEL_PREFIX + "flyhigh/").length())) {
+                    case "flyhigh_web_bg.wasm": return asset("application/wasm", "flyhigh/flyhigh_web_bg.wasm");
+                    case "flyhighfg.bin": return asset("application/octet-stream", "flyhigh/flyhighfg.bin");
+                    case "graph.json": return asset("application/json", "flyhigh/graph.json");
+                    case "flyhighfg.json": return asset("application/json", "flyhigh/flyhighfg.json");
+                    default: return empty(404, "Not Found");
+                }
+            }
             if (ASSET_HOST.equals(host)) {
                 if ("/player.html".equals(path)) return asset("text/html", "player.html");
                 if ("/player.js".equals(path)) return asset("application/javascript", "player.js");
@@ -1593,6 +1773,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         navigation.setVisibility(View.VISIBLE);
         if (theater) web.evaluateJavascript("window.framegenPlayers?.setTheater(false)", null);
         theater = false;
+        updatePageBottomMargin();
         setFullscreenAppearance(false);
         showImmersiveBars(true);
         WebChromeClient.CustomViewCallback callback = fullscreenCallback;

@@ -19,7 +19,7 @@ $dex = Join-Path $work 'classes.dex'
 $unsigned = Join-Path $work 'unsigned.apk'
 $aligned = Join-Path $work 'aligned.apk'
 $keystore = Join-Path $work 'debug.keystore'
-$apk = Join-Path $project 'Framegen-Android-0.21.0-alpha.apk'
+$apk = Join-Path $project 'Framegen-Android-0.25.0-alpha.apk'
 
 function Invoke-BuildTool([string]$tool, [string[]]$arguments) {
     & $tool @arguments
@@ -61,7 +61,7 @@ Invoke-BuildTool "$tools\aapt2.exe" @('compile', '--dir', "$source\res", '-o', $
 Invoke-BuildTool "$tools\aapt2.exe" @(
     'link', '-I', $androidJar, '--manifest', $manifest, '-A', "$source\assets",
     '--min-sdk-version', '29', '--target-sdk-version', '36',
-    '--version-code', '21', '--version-name', '0.21.0-alpha', '-o', $unsigned,
+    '--version-code', '25', '--version-name', '0.25.0-alpha', '-o', $unsigned,
     '--auto-add-overlay', '-R', $resources
 )
 $sources = @(Get-ChildItem -LiteralPath "$source\java" -Recurse -Filter '*.java' -File |
