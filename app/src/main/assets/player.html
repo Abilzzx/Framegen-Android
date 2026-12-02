@@ -3,74 +3,63 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Framegen Android</title>
-<style>
-  :root { color-scheme:dark; font-family:system-ui,sans-serif; background:#10151d; color:#eff5fd }
-  * { box-sizing:border-box }
-  main { max-width:760px; margin:auto; padding:clamp(20px,6vh,56px) 18px 100px }
-  .welcome { display:flex; align-items:center; gap:16px; margin:0 0 24px }
-  .mark { display:grid; place-items:center; width:54px; height:54px; border-radius:17px;
-    background:#23384f; color:#a6dcff; font-size:19px; flex:none }
-  h1 { font-size:clamp(1.65rem,6vw,2.25rem); font-weight:680; letter-spacing:-.035em; margin:0 }
-  .welcome p { margin:1px 0 0; color:#aebdce; font-size:.875rem }
-  .search { display:flex; align-items:center; gap:6px; min-height:48px; margin:0 0 14px;
-    padding:3px 4px 3px 14px; border:1px solid #2b3b50; background:#1c2735; border-radius:24px }
-  .search input { flex:1; min-width:0; padding:8px 0; font:inherit; color:inherit;
-    background:none; border:none; outline:none }
-  .search:focus-within { border-color:#a6dcff }
-  .search button { min-height:40px; color:#102236; border-radius:20px; background:#a6dcff }
-  .shortcuts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(132px,100%),1fr)); gap:10px; margin-top:14px }
-  .shortcuts a { display:flex; align-items:center; justify-content:space-between; gap:6px; min-height:52px;
-    flex:1; padding:0 12px; border:1px solid #293647; border-radius:12px;
-    color:#eff5fd; background:#171f2b; text-decoration:none; font-size:.9rem }
-  .shortcuts span { color:#a6dcff }
-  video { display:none; width:100%; max-height:60dvh; aspect-ratio:16/9; object-fit:contain; background:#050708; border-radius:14px }
-  main[data-loaded] { padding-top:12px }
-  main[data-loaded] video { display:block }
-  main[data-loaded] .welcome, main[data-loaded] .search, main[data-loaded] .shortcuts { display:none }
-  label { display:inline-flex; align-items:center; gap:10px; min-height:48px; padding:0 16px;
-    background:#a6dcff; color:#102236; border-radius:12px; font-weight:650 }
-  main[data-loaded] label { margin-top:4px; background:#202b3a; color:#eff5fd }
-  input[type=file] { position:absolute; width:1px; height:1px; opacity:0 }
-  label:focus-within, a:focus-visible, button:focus-visible { outline:2px solid #a6dcff; outline-offset:3px }
-  .transport { display:flex; align-items:center; gap:12px; margin:12px 0 }
-  .transport[hidden] { display:none }
-  .transport input { flex:1; min-width:0 }
-  main:fullscreen { box-sizing:border-box; max-width:none; width:100%; height:100%; padding:8px; background:#050708 }
-  main:fullscreen video { height:calc(100% - 62px); max-height:none; object-fit:contain }
-  main:fullscreen .welcome, main:fullscreen .search, main:fullscreen .shortcuts, main:fullscreen label, main:fullscreen #error { display:none }
-  main:fullscreen .transport { margin:8px 0 }
-  main[data-framegen-theater] .transport { position:absolute; left:12px; right:12px; bottom:8px; z-index:2147483001 }
-  main[data-framegen-theater] .welcome, main[data-framegen-theater] .search, main[data-framegen-theater] .shortcuts, main[data-framegen-theater] label { display:none }
-  main[data-framegen-theater] #full { display:none }
-  button { min-height:44px; padding:0 12px; font:inherit; background:#202b3a; color:#eff5fd; border:0; border-radius:10px }
-  input[type=range] { accent-color:#a6dcff }
-  #error { color:#ffb6a8 }
-</style>
+<link rel="stylesheet" href="/player.css">
 <main>
-  <header class="welcome">
-    <span class="mark" aria-hidden="true">▶</span>
-    <div><h1>Framegen</h1><p>Открой файл или сайт с видео</p></div>
-  </header>
-  <form class="search" action="https://www.google.com/search" method="get">
-    <input type="search" name="q" aria-label="Поиск Google" placeholder="Поиск Google" required>
-    <button type="submit">Найти</button>
-  </form>
+  <div class="home">
+    <header class="welcome">
+      <span class="mark" aria-hidden="true"><i></i></span>
+      <h1>Framegen</h1>
+      <button id="appearance" class="icon-button glass" type="button" aria-label="Настроить обои">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m4 17 5-4 3 2 4-5 4 5"/></svg>
+      </button>
+    </header>
+    <form class="search glass" action="https://www.google.com/search" method="get">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>
+      <input type="search" name="q" aria-label="Поиск Google" placeholder="Искать в Google" required>
+      <button type="submit" aria-label="Найти в Google">→</button>
+    </form>
+    <section aria-labelledby="shortcuts-title">
+      <div class="section-heading">
+        <h2 id="shortcuts-title">Быстрый доступ</h2>
+        <button id="add" type="button" class="icon-button glass" aria-label="Добавить ярлык">＋</button>
+      </div>
+      <div id="shortcuts" class="shortcuts"></div>
+    </section>
+    <section id="frequent" hidden aria-labelledby="frequent-title">
+      <h2 id="frequent-title">Часто посещаемые</h2>
+      <div id="visited" class="shortcuts"></div>
+    </section>
+  </div>
   <video playsinline></video>
   <div class="transport" hidden>
     <button id="play" type="button">Играть</button>
     <input id="seek" type="range" min="0" max="0" step="0.1" aria-label="Позиция видео">
     <button id="full" type="button" aria-label="На весь экран">⛶</button>
   </div>
-  <label><span aria-hidden="true">＋</span> Открыть видео <input type="file" accept="video/*"></label>
-  <nav class="shortcuts" aria-label="Быстрые ссылки">
-    <a href="https://m.youtube.com/">YouTube <span aria-hidden="true">↗</span></a>
-    <a href="https://www.kinopoisk.ru/">Кинопоиск <span aria-hidden="true">↗</span></a>
-    <a href="https://hdrezka.fi/">HDRezka <span aria-hidden="true">↗</span></a>
-    <a href="https://anilibria.top/">AniLiberty <span aria-hidden="true">↗</span></a>
-    <a href="https://animego.gg/">AnimeGO <span aria-hidden="true">↗</span></a>
-    <a href="https://www.google.com/">Discover <span aria-hidden="true">↗</span></a>
-  </nav>
+  <label class="open-video glass"><span aria-hidden="true">▶</span> Открыть видео <input id="video-file" type="file" accept="video/*"></label>
   <p id="error" role="status"></p>
 </main>
+<dialog id="shortcut-dialog">
+  <form id="shortcut-form">
+    <h2>Добавить ярлык</h2>
+    <label>Название<input id="site-name" maxlength="32" required></label>
+    <label>Адрес сайта<input id="site-url" inputmode="url" maxlength="2000" placeholder="example.com" required></label>
+    <p id="shortcut-error" role="status"></p>
+    <div class="dialog-actions">
+      <button type="button" data-close>Отмена</button>
+      <button class="primary" type="submit">Добавить</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="wallpaper-dialog">
+  <h2>Обои главной</h2>
+  <label class="open-video glass">Выбрать картинку<input id="wallpaper-file" type="file" accept="image/*"></label>
+  <p id="wallpaper-status" role="status"></p>
+  <div class="dialog-actions">
+    <button id="reset-wallpaper" type="button">Сбросить</button>
+    <button class="primary" type="button" data-close>Готово</button>
+  </div>
+</dialog>
 <script src="/player.js"></script>
+<script src="/home.js"></script>
 </html>

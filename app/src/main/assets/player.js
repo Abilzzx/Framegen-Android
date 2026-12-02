@@ -26,7 +26,7 @@ document.querySelector('#full').addEventListener('click', () => {
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     else player.requestFullscreen().catch(() => {});
 });
-document.querySelector('input[type=file]').addEventListener('change', (event) => {
+document.querySelector('#video-file').addEventListener('change', (event) => {
     const file = event.target.files[0];
     if (!file) return;
     error.textContent = '';

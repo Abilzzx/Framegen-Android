@@ -75,6 +75,40 @@ function installPlayerManager(win, installEngine) {
     let suspended = false;
     let audioDocuments = [win.document];
     let audioElement;
+    let backgroundAudio = false;
+    let retryAudioUntil = 0;
+    let retryTimer;
+    let hiddenPauseAt = -Infinity;
+
+    function leaveBackgroundAudio() {
+        backgroundAudio = false;
+        retryAudioUntil = 0;
+        hiddenPauseAt = -Infinity;
+        if (retryTimer != null) win.clearTimeout(retryTimer);
+        retryTimer = undefined;
+    }
+
+    function retryInterruptedAudio(event) {
+        const media = event.target;
+        if (media !== audioElement) return;
+        const now = win.performance.now();
+        hiddenPauseAt = now;
+        if (!backgroundAudio || now >= retryAudioUntil) return;
+        retryAudioUntil = 0;
+        retryTimer = win.setTimeout(() => {
+            retryTimer = undefined;
+            if (backgroundAudio && audioElement === media && media.isConnected && media.paused && !media.ended) {
+                media.play()?.catch(() => {});
+            }
+        }, 220);
+    }
+
+    win.document.addEventListener?.('playing', event => {
+        const bridge = win.framegenAudioPlayback;
+        if (!bridge || !audible(event.target)) return;
+        try { bridge.postMessage('playing'); } catch {}
+    }, true);
+    win.document.addEventListener?.('pause', retryInterruptedAudio, true);
 
     function audible(media) {
         return media?.isConnected && !media.paused && !media.ended
@@ -121,6 +155,7 @@ function installPlayerManager(win, installEngine) {
         suspend(pausePlayback = false) {
             suspended = true;
             if (pausePlayback) {
+                leaveBackgroundAudio();
                 engine.setTheater(false);
                 for (const {win: frame} of playerFrames(win).documents) {
                     for (const root of playerRoots(frame.document)) {
@@ -146,10 +181,35 @@ function installPlayerManager(win, installEngine) {
         canResumeAudio() {
             return Boolean(audioElement?.isConnected && !audioElement.ended && audioElement.paused);
         },
+        enterBackgroundAudio(resumeOnHide = false) {
+            this.suspend();
+            backgroundAudio = true;
+            const playing = this.audioPlaying();
+            if (resumeOnHide && audioElement?.ownerDocument === win.document) {
+                const now = win.performance.now();
+                const justPaused = this.canResumeAudio() && now - hiddenPauseAt < 350;
+                if (playing || justPaused) retryAudioUntil = now + 3000;
+                if (justPaused) {
+                    retryInterruptedAudio({target: audioElement});
+                    return true;
+                }
+            }
+            return playing;
+        },
+        leaveBackgroundAudio,
         resumeAudio() {
-            if (this.canResumeAudio()) return audioElement.play()?.catch(() => {});
+            if (this.canResumeAudio()) {
+                if (suspended) this.enterBackgroundAudio(true);
+                return audioElement.play()?.catch(() => {});
+            }
+        },
+        pauseAudio() {
+            leaveBackgroundAudio();
+            if (audible(audioElement)) audioElement.pause();
+            hiddenPauseAt = -Infinity;
         },
         pausePlayback() {
+            leaveBackgroundAudio();
             for (const media of playbackElements()) {
                 if (!media.paused) media.pause();
             }
@@ -164,6 +224,7 @@ function installPlayerManager(win, installEngine) {
         },
     };
     win.addEventListener('pagehide', () => {
+        leaveBackgroundAudio();
         if (engine !== main) {
             engine.dispose();
             selected = win;

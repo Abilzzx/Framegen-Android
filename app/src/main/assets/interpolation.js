@@ -26,6 +26,7 @@ let compatibilityOnly = false;
 let flyHigh = false;
 let animeSmoothing = true;
 let portableGpu = false;
+let compactFlyHigh = false;
 let quality = 0;
 let powerTier = 0;
 let model;
@@ -466,22 +467,21 @@ async function prepareBackend(active, first) {
                 const portable = portableGpu || active.flyHighPortable;
                 const large = quality > 0 && !portable && powerTier === 0;
                 const cadence = useFlyHighCadence(active);
-                // Anime uses the GPU-only path to avoid per-frame classification readback.
-                const fastLevel = targetFps >= 90 || cadence
-                    ? Math.max(active.flyHighLevel ?? 0, portable || powerTier ? 1 : 0) : -1;
+                const fastLevel = targetFps >= 90 || cadence || compactFlyHigh || active.flyHighLevel > 0
+                    ? Math.max(active.flyHighLevel ?? 0, portable || powerTier || compactFlyHigh ? 1 : 0) : -1;
                 const sizes = cadence ? [[320, 576], [288, 512], [224, 400]]
                     : [large ? [480, 854] : [384, 688], [320, 576], [256, 464]];
                 const modelFrame = fastLevel >= 0 ? frameDimensions(video, ...sizes[fastLevel])
                     : large ? frameDimensions(video, 540, 960)
                     : portable || powerTier ? frameDimensions(video, 288, 512) : frameDimensions(video, 384, 688);
-                const fullResolution = !portable && !powerTier
-                    && (fastLevel === 0 || (youtube && fastLevel !== 2));
+                const fullResolution = !portable && !powerTier && fastLevel < 2
+                    && (fastLevel === 0 || youtube || (compactFlyHigh && !cadence));
                 const displaySize = fullResolution ? [1080, 1920]
                     : fastLevel === 2 && !youtube ? [540, 960] : [720, 1280];
                 canvas = makeCanvas(video, ...displaySize, false);
                 backend = await makeFlyHighBackend(canvas, modelFrame, video, targetFps, cadence, fastLevel,
-                    portable, valid, onError, active.flyHighCanvasCapture);
-                if (fastLevel >= 0) active.flyHighLevel = fastLevel;
+                    portable, valid, onError, portableGpu || active.flyHighCanvasCapture);
+                active.flyHighLevel = Math.max(0, fastLevel);
             } else if (kind === 'neural') {
                 let adapter = await navigator.gpu?.requestAdapter();
                 if (!valid()) return;
@@ -517,7 +517,8 @@ async function prepareBackend(active, first) {
                 if (!valid()) return;
                 const economical = powerTier !== 0 || active.reducedResolution || portableGpu;
                 canvas = portableGpu && kind === 'motion'
-                    ? active.reducedResolution ? makeCanvas(video, 360, 640) : makeCanvas(video, 540, 960)
+                    ? active.reducedResolution || powerTier >= 2 ? makeCanvas(video, 360, 640)
+                        : targetFps > 60 ? makeCanvas(video, 480, 854) : makeCanvas(video, 540, 960)
                     : economical
                     ? makeCanvas(video, powerTier < 2 && (quality || active.reducedResolution) ? 480 : 360,
                         powerTier < 2 && (quality || active.reducedResolution) ? 854 : 640)
@@ -729,7 +730,7 @@ function render(active, now) {
     // callback is offset from the source cadence. Model inference is per midpoint.
     const displayRate = Math.min(targetFps, refresh);
     const drawsPerPair = pair.length * displayRate / rate;
-    if ((active.kind === 'neural' || active.kind === 'neural-gl' || backend.fast)
+    if ((active.kind === 'neural' || active.kind === 'neural-gl')
         && !pair.skippedSourceFrame && Math.abs(drawsPerPair - 2) < 0.12) {
         phase = Math.round(Math.min(1, fraction) * 2) / 2;
         if (phase === 0.5 && active.lastMidpoint === pair && active.visible) return;
@@ -816,19 +817,23 @@ function sample(active, now) {
         }
     } else active.cadenceSamples = 0;
     const affordable = Math.min(targetFps, active.rafFps);
-    if (active.kind === 'flyhigh' && active.backend?.fast && active.visible) {
+    if (active.kind === 'flyhigh' && active.backend && active.visible) {
         const queue = active.backend.queueMilliseconds();
         const gpuBehind = queue != null && queue > (1000 / targetFps) * 2;
         const cadence = active.backend.cadence;
-        const missedTarget = affordable >= (cadence ? 58 : 75) && active.outputFps < affordable * 0.88;
+        const behindInput = active.engineInputFps != null
+            && active.engineInputFps < active.inputFps * 0.85;
+        const missedTarget = (behindInput || gpuBehind) && affordable >= 55
+            && active.outputFps < affordable * 0.88;
         const missedRefresh = gpuBehind && active.rafFps < targetFps * 0.88;
         const canReduce = active.flyHighLevel < 2;
-        const animeStall = cadence && active.outputFps < Math.min(55, affordable * 0.9);
-        const overloaded = canReduce ? missedTarget || missedRefresh : animeStall;
-        active.slowSamples = active.generatedFps > 0 && overloaded ? active.slowSamples + 1 : 0;
+        const persistentStall = behindInput && active.outputFps < Math.min(55, affordable * 0.9);
+        const overloaded = canReduce ? missedTarget || missedRefresh : persistentStall;
+        active.slowSamples = active.engineInputFps > 0 && overloaded ? active.slowSamples + 1 : 0;
         if (active.slowSamples >= (cadence ? 2 : 3)) {
             if (canReduce) active.flyHighLevel++;
             discardBackend(active);
+            if (!canReduce) active.flyHighFailure = 'Не успевает обрабатывать исходные кадры';
             prepareBackend(active, canReduce ? 'flyhigh' : 'motion');
             return;
         }
@@ -848,7 +853,8 @@ function sample(active, now) {
         }
     }
     if (active.kind === 'motion' && active.visible && affordable > 0 && targetFps > 60
-        && powerTier === 0 && !active.reducedResolution && active.canvas.width * active.canvas.height > 410000) {
+        && powerTier === 0 && !active.reducedResolution
+        && active.canvas.width * active.canvas.height > (portableGpu ? 360000 : 410000)) {
         active.slowSamples = active.outputFps < affordable * 0.84 ? (active.slowSamples ?? 0) + 1 : 0;
         if (active.slowSamples >= 3) {
             active.reducedResolution = true;
@@ -892,7 +898,7 @@ function tick(now) {
             && (!flyHigh || active.inputFps != null)) {
             prepareBackend(active, compatibilityOnly || active.neuralSlow ? 'motion'
                 : flyHigh ? active.flyHighFailure ? (portableGpu || useFlyHighCadence(active) ? 'motion' : 'neural-gl') : 'flyhigh'
-                : neuralFailure || powerTier > 0 ? 'neural-gl' : 'neural');
+                : portableGpu || neuralFailure || powerTier > 0 ? 'neural-gl' : 'neural');
         }
         if (!generate && active.tried) {
             discardBackend(active);
@@ -964,10 +970,12 @@ window.framegenAndroid = {
         window.removeEventListener('pagehide', stop);
         delete window.framegenAndroid;
     },
-    configure(fps, compat, ads, detail = 0, tier = 0, fly = false, anime = true, portable = false) {
+    configure(fps, compat, ads, detail = 0, tier = 0, fly = false, anime = true, portable = false,
+        compact = false) {
         if (![0, 60, 90, 120, 144].includes(fps)) return;
         const switching = compatibilityOnly !== compat || quality !== detail || powerTier !== tier
-            || flyHigh !== fly || (fly && animeSmoothing !== anime) || portableGpu !== portable
+            || flyHigh !== fly || (fly && (animeSmoothing !== anime || compactFlyHigh !== compact))
+            || portableGpu !== portable
             || Boolean(fps) !== Boolean(targetFps);
         const targetChanged = targetFps !== fps;
         if (compatibilityOnly && !compat) neuralFailure = webGlNeuralFailure = '';
@@ -975,6 +983,7 @@ window.framegenAndroid = {
         flyHigh = fly;
         animeSmoothing = anime;
         portableGpu = portable;
+        compactFlyHigh = compact;
         quality = detail;
         powerTier = tier;
         targetFps = fps;
