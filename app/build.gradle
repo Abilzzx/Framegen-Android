@@ -8,8 +8,8 @@ android {
         applicationId 'app.framegen.android'
         minSdk 29
         targetSdk 36
-        versionCode 25
-        versionName '0.25.0-alpha'
+        versionCode 33
+        versionName '1.0.4'
     }
 }
 
