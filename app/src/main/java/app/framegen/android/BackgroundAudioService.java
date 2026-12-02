@@ -19,6 +19,7 @@ public final class BackgroundAudioService extends Service {
     interface PlaybackControls {
         void pauseBackgroundAudio(int session);
         void resumeBackgroundAudio(int session);
+        void stopBackgroundAudio(int session);
     }
 
     private static final String CHANNEL = "background_audio";
@@ -82,8 +83,10 @@ public final class BackgroundAudioService extends Service {
             startForeground(NOTIFICATION_ID, createNotification(),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
             if (sessionId != currentSession || controls.get() == null) stopSelf(startId);
-        } else if (requested != 0 && requested == sessionId && (PAUSE.equals(action) || STOP.equals(action))) {
+        } else if (requested != 0 && requested == sessionId && PAUSE.equals(action)) {
             pauseAudio();
+        } else if (requested != 0 && requested == sessionId && STOP.equals(action)) {
+            stopAudio();
         } else if (requested != 0 && requested == sessionId && PLAY.equals(action)) {
             playAudio();
         } else if (sessionId == 0) {
@@ -101,7 +104,7 @@ public final class BackgroundAudioService extends Service {
             mediaSession.setCallback(new MediaSession.Callback() {
                 @Override public void onPlay() { playAudio(); }
                 @Override public void onPause() { pauseAudio(); }
-                @Override public void onStop() { pauseAudio(); }
+                @Override public void onStop() { stopAudio(); }
             });
         }
         PendingIntent showApp = PendingIntent.getActivity(this, 0,
@@ -147,6 +150,11 @@ public final class BackgroundAudioService extends Service {
     private void playAudio() {
         PlaybackControls host = controls.get();
         if (currentSession == sessionId && host != null) host.resumeBackgroundAudio(sessionId);
+    }
+
+    private void stopAudio() {
+        PlaybackControls host = controls.get();
+        if (currentSession == sessionId && host != null) host.stopBackgroundAudio(sessionId);
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }

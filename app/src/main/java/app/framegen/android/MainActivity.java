@@ -16,6 +16,7 @@ import android.content.res.ColorStateList;
 import android.graphics.drawable.Drawable;
 import android.text.TextUtils;
 import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.PopupWindow;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -49,6 +50,8 @@ import androidx.webkit.ScriptHandler;
 import androidx.webkit.WebMessageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -92,6 +95,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private WebView web;
     private FrameLayout pages;
     private final List<BrowserTab> tabs = new ArrayList<>();
+    private final java.util.LinkedHashMap<String, Long> siteVisits = new java.util.LinkedHashMap<>();
     private BrowserTab activeTab;
     private ImageButton tabsAction;
     private FrameLayout root;
@@ -125,6 +129,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private boolean theater;
     private int quality;
     private ValueCallback<Uri[]> fileResult;
+    private BrowserTab videoPickerTab;
     private View fullscreen;
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private String runtime;
@@ -171,8 +176,10 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private final Runnable audioPoll = this::checkHiddenAudio;
 
     private static final class BrowserTab {
-        WebView view;
+        PlaybackWebView view;
         String url;
+        String lastVisitUrl;
+        boolean localVideo;
         int documentId;
         int progress = 100;
         boolean pageReady;
@@ -269,7 +276,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
                     + "const flyHighBindings = (() => {\n" + flyHigh
                     + "\nreturn { FhEngine, FhPacer, init: __wbg_init };\n})();\n"
                     + "const flyHighAdapters = (() => {\n" + adapters
-                    + "\nreturn { VideoSource, CanvasPresenter };\n})();\n"
+                    + "\nreturn { VideoSource, CanvasPresenter, ReadbackNudge, CostSampler };\n})();\n"
                     + modelCode + "\n" + readAsset("compatibility.js")
                     + "\n" + readAsset("framegen/neural-gl.js")
                     + "\n" + readAsset("flyhigh-player.js")
@@ -282,13 +289,18 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         quality = getPreferences(MODE_PRIVATE).getInt("quality", 0);
         engineMode = getPreferences(MODE_PRIVATE).getInt("engineMode",
                 getPreferences(MODE_PRIVATE).getBoolean("allowNeural", false) ? ENGINE_RT : ENGINE_AUTO);
+        if (engineMode < ENGINE_AUTO || engineMode > ENGINE_FLYHIGH) {
+            engineMode = ENGINE_AUTO;
+            getPreferences(MODE_PRIVATE).edit().putInt("engineMode", engineMode).apply();
+        }
         animeSmoothing = getPreferences(MODE_PRIVATE).getBoolean("animeSmoothing", true);
         browserAnimations = getPreferences(MODE_PRIVATE).getBoolean("browserAnimations", true);
         lastTargetFps = getPreferences(MODE_PRIVATE).getInt("lastTargetFps", 60);
         String soc = android.os.Build.VERSION.SDK_INT >= 31
                 ? android.os.Build.SOC_MANUFACTURER + " " + android.os.Build.SOC_MODEL : "";
         portableGpu = (soc + " " + android.os.Build.HARDWARE + " " + android.os.Build.BOARD)
-                .toLowerCase(java.util.Locale.ROOT).matches(".*(?:mediatek|dimensity|\\bmt\\d{4}).*");
+                .toLowerCase(java.util.Locale.ROOT).matches(".*(?:media[ _-]?tek|dimensity|\\bmt[ _-]?\\d{4}).*");
+        restoreSiteVisits();
         ecoMode = getPreferences(MODE_PRIVATE).getBoolean("ecoMode", false);
         backgroundAudio = getPreferences(MODE_PRIVATE).getBoolean("backgroundAudio", false);
         blockAds = getPreferences(MODE_PRIVATE).getBoolean("blockAds", true);
@@ -319,7 +331,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         if (urls != null) {
             for (String url : urls) {
                 if (url != null && isHttps(Uri.parse(url))) tabs.add(new BrowserTab(url));
-                if (tabs.size() == MAX_TABS) break;
+                if (tabs.size() == MAX_TABS + 1) break;
             }
         }
         if (tabs.isEmpty()) tabs.add(new BrowserTab(HOME));
@@ -336,7 +348,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     }
 
     private WebView createWebView(BrowserTab tab) {
-        WebView view = new WebView(this);
+        PlaybackWebView view = new PlaybackWebView(this);
         tab.view = view;
         view.setBackgroundColor(BACKGROUND);
         view.getSettings().setSupportMultipleWindows(true);
@@ -350,6 +362,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         view.setWebChromeClient(new BrowserChrome(tab));
         view.setOnLongClickListener(ignored -> showLinkMenu(tab));
         registerSponsorLookup(tab);
+        registerAudioPlaybackListener(tab);
         registerYoutubeFilter(tab);
         pages.addView(view, new FrameLayout.LayoutParams(-1, -1));
         return view;
@@ -361,9 +374,67 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
                     android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
+        addTab(url);
+    }
+
+    private void addTab(String url) {
         BrowserTab tab = new BrowserTab(url);
         tabs.add(tab);
         selectTab(tab);
+    }
+
+    private void showHome() {
+        if (HOME.equals(activeTab.url) && !activeTab.localVideo) return;
+        for (BrowserTab tab : tabs) {
+            if (HOME.equals(tab.url) && !tab.localVideo) {
+                selectTab(tab);
+                return;
+            }
+        }
+        // Keep every open page, even when all normal tab slots are occupied.
+        if (tabs.size() <= MAX_TABS) addTab(HOME);
+        else android.widget.Toast.makeText(this, "Закрой одну из вкладок, чтобы открыть главную.",
+                android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    private void restoreSiteVisits() {
+        try {
+            JSONObject stored = new JSONObject(getPreferences(MODE_PRIVATE).getString("siteVisits", "{}"));
+            stored.keys().forEachRemaining(origin -> siteVisits.put(origin, stored.optLong(origin)));
+        } catch (org.json.JSONException ignored) {}
+    }
+
+    private void recordSiteVisit(BrowserTab tab, String url) {
+        Uri uri = Uri.parse(url).buildUpon().fragment(null).build();
+        if (!isHttps(uri) || ASSET_HOST.equalsIgnoreCase(uri.getHost())
+                || uri.toString().equals(tab.lastVisitUrl)) return;
+        tab.lastVisitUrl = uri.toString();
+        String origin = "https://" + uri.getEncodedAuthority().toLowerCase(java.util.Locale.ROOT);
+        long visits = siteVisits.getOrDefault(origin, 0L);
+        if (visits == 0 && siteVisits.size() >= 100) {
+            String least = Collections.min(siteVisits.entrySet(), java.util.Map.Entry.comparingByValue()).getKey();
+            siteVisits.remove(least);
+        }
+        siteVisits.put(origin, Math.min(100000L, visits + 1));
+        getPreferences(MODE_PRIVATE).edit().putString("siteVisits", new JSONObject(siteVisits).toString()).apply();
+    }
+
+    private void updateHomeVisits(BrowserTab tab) {
+        if (tab == null || tab.view == null || !HOME.equals(tab.view.getUrl())) return;
+        JSONArray payload = new JSONArray();
+        siteVisits.entrySet().stream().filter(entry -> entry.getValue() >= 2)
+                .sorted(java.util.Map.Entry.<String, Long>comparingByValue().reversed()
+                        .thenComparing(java.util.Map.Entry.comparingByKey())).limit(6).forEach(entry -> {
+                    String url = entry.getKey();
+                    String domain = Uri.parse(url).getHost();
+                    if (domain == null) return;
+                    try {
+                        payload.put(new JSONObject().put("url", url)
+                                .put("title", domain.replaceFirst("^(www|m)\\.", "")));
+                    } catch (org.json.JSONException ignored) {}
+                });
+        tab.view.evaluateJavascript("if(location.href===" + JSONObject.quote(HOME)
+                + ")window.framegenHome?.setVisits(JSON.parse(" + JSONObject.quote(payload.toString()) + "))", null);
     }
 
     private void selectTab(BrowserTab tab) {
@@ -374,6 +445,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         closeFullscreen();
         if (activeTab != null) {
             WebView old = activeTab.view;
+            activeTab.view.setBackgroundPlayback(false);
             old.evaluateJavascript(
                     "window.framegenPlayers?.suspend(true);"
                     + "document.querySelectorAll('video,audio').forEach(media=>media.pause());", null);
@@ -384,6 +456,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         boolean load = tab.view == null;
         web = load ? createWebView(tab) : tab.view;
         web.setVisibility(View.VISIBLE);
+        tab.view.setBackgroundPlayback(backgroundAudio);
         if (observing) web.onResume();
         videoPlaying = false;
         requestedRefresh = -1;
@@ -393,7 +466,10 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         updateTabButton();
         showStats(null);
         if (load) web.loadUrl(tab.url);
-        else if (tab.pageReady) setMode();
+        else if (tab.pageReady) {
+            setMode();
+            updateHomeVisits(tab);
+        }
         if (!load && browserAnimations && ValueAnimator.areAnimatorsEnabled()) {
             web.animate().cancel();
             web.setAlpha(0.78f);
@@ -524,7 +600,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         compactGpu = gpu.isEmpty() ? "GPU —" : gpu;
         String detailLine = backend + (note.isEmpty() ? "" : (backend.isEmpty() ? "" : " · ") + note);
         if (stats != null && stats.optBoolean("animeCadenceActive")) detailLine += " · плавность аниме";
-        if (stats != null && stats.optBoolean("flyHighFast")) detailLine += " · быстрый режим";
+        if (stats != null && stats.optBoolean("flyHighActive")) detailLine += " · Stream + Pacer";
         detailedStats = "Видео " + source + " FPS  ·  FG " + output + " FPS  ·  +" + generated
                 + "\n\n" + description + (detailLine.isEmpty() ? "" : "\n" + detailLine);
         if (effectiveFps > 0 && engineMode != ENGINE_AUTO && (stats == null
@@ -584,7 +660,9 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         super.onResume();
         web.onResume();
         observing = true;
+        activeTab.view.setBackgroundPlayback(backgroundAudio);
         mainHandler.removeCallbacks(audioPoll);
+        web.evaluateJavascript("window.framegenPlayers?.leaveBackgroundAudio()", null);
         thermalStatus = powerManager.getCurrentThermalStatus();
         powerManager.addThermalStatusListener(getMainExecutor(), thermalListener);
         IntentFilter filter = new IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
@@ -602,15 +680,22 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         mainHandler.removeCallbacks(statsPoll);
         powerManager.removeThermalStatusListener(thermalListener);
         unregisterReceiver(powerReceiver);
-        web.evaluateJavascript("window.framegenPlayers?.suspend()", null);
         updateRefreshRate();
         if (backgroundAudio) {
+            BrowserTab tab = activeTab;
+            int page = tab.documentId;
             silentAudioChecks = 0;
+            tab.view.setBackgroundPlayback(true);
+            web.evaluateJavascript("window.framegenPlayers?.enterBackgroundAudio(" + isYoutubePage() + ")", result -> {
+                if (!observing && activeTab == tab && page == tab.documentId && audioSession == 0
+                        && !"true".equals(result)) tab.view.setBackgroundPlayback(false);
+            });
             if (audioSession != 0) {
                 lastBackgroundAudio = SystemClock.elapsedRealtime();
                 mainHandler.postDelayed(audioPoll, 2500);
             }
         } else {
+            web.evaluateJavascript("window.framegenPlayers?.suspend()", null);
             pauseWebPlayback();
             web.onPause();
         }
@@ -629,6 +714,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
             stopAudioSession();
             return;
         }
+        activeTab.view.setBackgroundPlayback(true);
         audioRetryTime = 0;
         probeForegroundAudio();
     }
@@ -643,6 +729,20 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         });
     }
 
+    private void registerAudioPlaybackListener(BrowserTab tab) {
+        try {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return;
+            WebViewCompat.addWebMessageListener(tab.view, "framegenAudioPlayback", YOUTUBE_ORIGINS,
+                    (view, message, origin, mainFrame, reply) -> {
+                        if (mainFrame && backgroundAudio && observing && tab == activeTab
+                                && message.getType() == WebMessageCompat.TYPE_STRING
+                                && "playing".equals(message.getData())) probeForegroundAudio();
+                    });
+        } catch (RuntimeException | LinkageError unavailable) {
+            // Playback is also detected by the normal stats poll.
+        }
+    }
+
     private void updateAudioSession(boolean playing) {
         if (!playing) {
             stopAudioSession();
@@ -653,6 +753,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         String title = name == null ? "" : oneLine(name, 80);
         audioSession = BackgroundAudioService.start(this, this, title.isEmpty() ? "Framegen" : title);
         if (audioSession == 0) audioRetryTime = SystemClock.elapsedRealtime() + 10000;
+        else activeTab.view.setBackgroundPlayback(true);
     }
 
     private void checkHiddenAudio() {
@@ -674,6 +775,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
                     silentAudioChecks = 0;
                     BackgroundAudioService.reportPaused(session, false);
                 } else if ("0".equals(result)) {
+                    lastBackgroundAudio = SystemClock.elapsedRealtime();
                     silentAudioChecks = 0;
                     BackgroundAudioService.reportPaused(session, true);
                 } else if ("-1".equals(result) && ++silentAudioChecks >= 2) {
@@ -692,18 +794,36 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     @Override public void pauseBackgroundAudio(int session) {
         if (session != audioSession) return;
         audioRetryTime = SystemClock.elapsedRealtime() + 2500;
-        pauseWebPlayback();
-        stopAudioSession();
-        if (!observing) web.onPause();
+        web.evaluateJavascript("window.framegenPlayers?.pauseAudio()", null);
+        if (!observing) activeTab.view.setBackgroundPlayback(false);
+        lastBackgroundAudio = SystemClock.elapsedRealtime();
+        BackgroundAudioService.reportPaused(session, true);
     }
 
     @Override public void resumeBackgroundAudio(int session) {
-        if (session == audioSession) web.evaluateJavascript("window.framegenPlayers?.resumeAudio();", null);
+        if (session != audioSession) return;
+        lastBackgroundAudio = SystemClock.elapsedRealtime();
+        activeTab.view.setBackgroundPlayback(true);
+        web.evaluateJavascript("window.framegenPlayers?.resumeAudio();", null);
+    }
+
+    @Override public void stopBackgroundAudio(int session) {
+        if (session != audioSession) return;
+        audioRetryTime = SystemClock.elapsedRealtime() + 2500;
+        pauseWebPlayback();
+        stopAudioSession();
+        if (!observing) {
+            activeTab.view.setBackgroundPlayback(false);
+            web.onPause();
+        }
     }
 
     private void stopAudioSession() {
         BackgroundAudioService.stop(this, audioSession);
         audioSession = 0;
+        if (activeTab != null && activeTab.view != null) {
+            activeTab.view.setBackgroundPlayback(observing && backgroundAudio);
+        }
         checkingBackgroundAudio = false;
         mainHandler.removeCallbacks(audioPoll);
     }
@@ -793,7 +913,7 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
             leaveAddress();
             if (web.canGoBack()) web.goBack();
         });
-        addIcon(navigation, BrowserIcon.HOME, "Главная и локальное видео", () -> openPage(HOME));
+        addIcon(navigation, BrowserIcon.HOME, "Главная", this::showHome);
         fgToggle = addDockChip("FG", 1.12f,
                 () -> changeTarget(targetFps == 0 ? lastTargetFps : 0));
         fgToggle.setOnLongClickListener(view -> { showEnginePanel(); return true; });
@@ -892,15 +1012,19 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     }
 
     private String engineLabel() {
-        if (engineMode == ENGINE_FLYHIGH) return "FlyHigh";
-        return engineMode == ENGINE_RT ? "RT-v7s" : "Авто";
+        return engineLabel(engineMode);
+    }
+
+    private String engineLabel(int engine) {
+        if (engine == ENGINE_FLYHIGH) return "FlyHIGH (высокий)";
+        return engine == ENGINE_RT ? "RT-v7s (средний)" : "Авто (низкий)";
     }
 
     private void showEnginePanel() {
         LinearLayout content = panelContent("Движок генерации");
-        addEngineOption(content, ENGINE_AUTO, "Авто · совместимость");
-        addEngineOption(content, ENGINE_RT, "RT-v7s");
-        addEngineOption(content, ENGINE_FLYHIGH, "FlyHigh · экспериментальный");
+        addEngineOption(content, ENGINE_AUTO, engineLabel(ENGINE_AUTO));
+        addEngineOption(content, ENGINE_RT, engineLabel(ENGINE_RT));
+        addEngineOption(content, ENGINE_FLYHIGH, engineLabel(ENGINE_FLYHIGH));
         menuSetting(content, "Плавность аниме в FlyHigh", () -> animeSmoothing ? "Вкл." : "Выкл.", () -> {
             animeSmoothing = !animeSmoothing;
             getPreferences(MODE_PRIVATE).edit().putBoolean("animeSmoothing", animeSmoothing).apply();
@@ -993,6 +1117,12 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private void showBrowserMenu() {
         leaveAddress();
         LinearLayout content = panelContent("Браузер");
+        LinearLayout actions = new LinearLayout(this);
+        addMenuAction(actions, BrowserIcon.HOME, "Главная", this::showHome);
+        addMenuAction(actions, BrowserIcon.TABS, "Вкладки", this::showTabsPanel);
+        addMenuAction(actions, BrowserIcon.STATS, "Статистика", this::showStatsPanel);
+        content.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+        addPanelHeading(content, "Страница");
         if (web.canGoForward()) menuRow(content, "Вперёд", "→", () -> web.goForward());
         menuRow(content, "На весь экран", "⛶", this::enterTheater);
         menuSetting(content, "Фоновый звук", () -> backgroundAudio ? "Вкл." : "Выкл.", this::toggleBackgroundAudio);
@@ -1086,27 +1216,62 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
     private void showTabsPanel() {
         leaveAddress();
         LinearLayout content = panelContent("Вкладки · " + tabs.size());
-        menuRow(content, "Новая вкладка", "+", () -> newTab(HOME));
+        Button create = new Button(this);
+        create.setText("＋  Новая вкладка");
+        create.setAllCaps(false);
+        create.setTextColor(GLASS_ACCENT);
+        create.setBackground(touchBackground(0x284dbaab, 16));
+        create.setOnClickListener(view -> newTab(HOME));
+        LinearLayout.LayoutParams createParams = new LinearLayout.LayoutParams(-1, dp(46));
+        createParams.setMargins(dp(6), dp(2), dp(6), dp(8));
+        content.addView(create, createParams);
         for (BrowserTab tab : tabs) {
             LinearLayout row = new LinearLayout(this);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            if (tab == activeTab) row.setBackground(rounded(0xff233b51, 12));
-            String domain = Uri.parse(tab.url).getHost();
+            row.setPadding(dp(10), dp(3), dp(2), dp(3));
+            boolean current = tab == activeTab;
+            boolean home = HOME.equals(tab.url);
+            String domain = home ? "Framegen" : Uri.parse(tab.url).getHost();
             String title = tab.view == null ? "" : oneLine(tab.view.getTitle() == null ? "" : tab.view.getTitle(), 64);
-            if (HOME.equals(tab.url)) title = "Главная";
+            if (home) title = tab.localVideo ? "Локальное видео" : "Главная";
             if (title.isEmpty()) title = domain == null ? tab.url : domain;
-            Button choose = new Button(this);
-            choose.setAllCaps(false);
-            choose.setText(title);
-            choose.setContentDescription(tab == activeTab ? title + " · активная" : title);
-            choose.setTextColor(tab == activeTab ? ACCENT : TEXT);
-            choose.setSingleLine(true);
-            choose.setEllipsize(TextUtils.TruncateAt.END);
-            choose.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-            choose.setPadding(dp(12), 0, dp(6), 0);
-            choose.setBackground(touchBackground(Color.TRANSPARENT, 12));
-            choose.setOnClickListener(view -> selectTab(tab));
-            row.addView(choose, new LinearLayout.LayoutParams(0, dp(46), 1));
+            row.setBackground(touchBackground(current ? 0x5961b9bd : 0x207eabcf, 16));
+            row.setContentDescription(current ? title + " · активная" : title);
+            row.setFocusable(true);
+            row.setOnClickListener(view -> selectTab(tab));
+            FrameLayout badge = new FrameLayout(this);
+            badge.setBackground(rounded(current ? 0x456ccdc8 : 0x405b7fa2, 11));
+            android.graphics.Bitmap favicon = tab.view == null ? null : tab.view.getFavicon();
+            if (favicon != null && !home) {
+                ImageView icon = new ImageView(this);
+                icon.setImageBitmap(favicon);
+                icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                badge.addView(icon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+            } else {
+                TextView icon = new TextView(this);
+                icon.setText(home ? "⌂" : title.substring(0, 1).toUpperCase(java.util.Locale.ROOT));
+                icon.setTextColor(GLASS_ACCENT);
+                badge.addView(icon, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+            }
+            row.addView(badge, new LinearLayout.LayoutParams(dp(35), dp(35)));
+            LinearLayout meta = new LinearLayout(this);
+            meta.setOrientation(LinearLayout.VERTICAL);
+            meta.setPadding(dp(10), 0, dp(4), 0);
+            TextView name = new TextView(this);
+            name.setText(title);
+            name.setTextColor(TEXT);
+            name.setTextSize(14);
+            name.setSingleLine(true);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            TextView subtitle = new TextView(this);
+            subtitle.setText((domain == null ? "" : domain) + (current ? "  ·  Активная" : ""));
+            subtitle.setTextColor(current ? GLASS_ACCENT : MUTED);
+            subtitle.setTextSize(11);
+            subtitle.setSingleLine(true);
+            subtitle.setEllipsize(TextUtils.TruncateAt.END);
+            meta.addView(name);
+            meta.addView(subtitle);
+            row.addView(meta, new LinearLayout.LayoutParams(0, -2, 1));
             Button close = new Button(this);
             close.setText("×");
             close.setTextSize(19);
@@ -1116,9 +1281,29 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
             close.setBackground(touchBackground(Color.TRANSPARENT, 12));
             close.setOnClickListener(view -> closeTab(tab));
             row.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
-            content.addView(row, new LinearLayout.LayoutParams(-1, -2));
+            LinearLayout.LayoutParams item = new LinearLayout.LayoutParams(-1, dp(58));
+            item.setMargins(dp(6), 0, dp(6), dp(5));
+            content.addView(row, item);
         }
         showPanel(content);
+    }
+
+    private void addMenuAction(LinearLayout content, BrowserIcon icon, String title, Runnable action) {
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setGravity(Gravity.CENTER);
+        tile.setBackground(touchBackground(0x375a8ba7, 15));
+        addIcon(tile, icon, title, () -> { dismissPanel(); action.run(); });
+        TextView caption = new TextView(this);
+        caption.setText(title);
+        caption.setTextSize(11);
+        caption.setTextColor(TEXT);
+        tile.addView(caption);
+        tile.setPadding(0, 0, 0, dp(8));
+        tile.setOnClickListener(view -> { dismissPanel(); action.run(); });
+        LinearLayout.LayoutParams slot = new LinearLayout.LayoutParams(0, -2, 1);
+        slot.setMargins(dp(4), dp(3), dp(4), dp(5));
+        content.addView(tile, slot);
     }
 
     private LinearLayout panelContent(String title) {
@@ -1183,7 +1368,11 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content);
         PopupWindow popup = new PopupWindow(scroll, width, Math.min(available, content.getMeasuredHeight()), true);
-        popup.setBackgroundDrawable(glassSurface(21));
+        GradientDrawable glass = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xf2405463, 0xf0223040, 0xf51c2937});
+        glass.setCornerRadius(dp(24));
+        glass.setStroke(dp(1), 0x62d9f2fd);
+        popup.setBackgroundDrawable(glass);
         popup.setAnimationStyle(0);
         popup.setElevation(dp(12));
         popup.setOutsideTouchable(true);
@@ -1613,6 +1802,8 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
             if (tab.closed) return;
             tab.url = url;
+            tab.localVideo = false;
+            if (HOME.equals(url)) tab.lastVisitUrl = null;
             tab.documentId++;
             tab.readingStats = tab.pageReady = false;
             if (tab.filterScript == null && (blockAds || skipSponsors)) applyYoutubeFilter(view);
@@ -1672,7 +1863,9 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
             }
             if (ASSET_HOST.equals(host)) {
                 if ("/player.html".equals(path)) return asset("text/html", "player.html");
+                if ("/player.css".equals(path)) return asset("text/css", "player.css");
                 if ("/player.js".equals(path)) return asset("application/javascript", "player.js");
+                if ("/home.js".equals(path)) return asset("application/javascript", "home.js");
                 return empty(404, "Not Found");
             }
             return null;
@@ -1680,6 +1873,10 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
 
         @Override public void onPageFinished(WebView view, String url) {
             if (tab.closed || !url.equals(view.getUrl())) return;
+            if (tab == activeTab) {
+                recordSiteVisit(tab, url);
+                updateHomeVisits(tab);
+            }
             if (tab.filterScript == null && (blockAds || skipSponsors)) applyYoutubeFilter(view);
             int page = tab.documentId;
             if (tab == activeTab) updateAddress(url);
@@ -1687,7 +1884,9 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
                 if (!tab.closed && page == tab.documentId && url.equals(view.getUrl())) {
                     tab.pageReady = true;
                     if (activeTab == tab && observing) setMode();
-                    else view.evaluateJavascript("window.framegenPlayers?.suspend()", null);
+                    else if (activeTab == tab && backgroundAudio) {
+                        view.evaluateJavascript("window.framegenPlayers?.enterBackgroundAudio(" + isYoutubePage() + ")", null);
+                    } else view.evaluateJavascript("window.framegenPlayers?.suspend()", null);
                 }
             });
         }
@@ -1695,7 +1894,10 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         @Override public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
             if (tab.closed || url == null) return;
             tab.url = url;
-            if (tab == activeTab) updateAddress(url);
+            if (tab == activeTab) {
+                updateAddress(url);
+                if (tab.pageReady && !isReload) recordSiteVisit(tab, url);
+            }
         }
     }
 
@@ -1720,13 +1922,16 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
             }
             if (fileResult != null) fileResult.onReceiveValue(null);
             fileResult = result;
+            boolean wallpaper = Arrays.asList(params.getAcceptTypes()).contains("image/*");
+            videoPickerTab = wallpaper ? null : tab;
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
-            intent.setType("video/*");
+            intent.setType(wallpaper ? "image/*" : "video/*");
             try {
                 startActivityForResult(intent, FILE_PICKER);
             } catch (android.content.ActivityNotFoundException error) {
                 fileResult = null;
+                videoPickerTab = null;
                 result.onReceiveValue(null);
             }
             return true;
@@ -1786,8 +1991,11 @@ public final class MainActivity extends Activity implements BackgroundAudioServi
         if (request != FILE_PICKER || fileResult == null) return;
         ValueCallback<Uri[]> callback = fileResult;
         fileResult = null;
-        callback.onReceiveValue(result == RESULT_OK && data != null && data.getData() != null
-                ? new Uri[] {data.getData()} : null);
+        Uri file = result == RESULT_OK && data != null ? data.getData() : null;
+        if (file != null && videoPickerTab != null && !videoPickerTab.closed
+                && HOME.equals(videoPickerTab.url)) videoPickerTab.localVideo = true;
+        videoPickerTab = null;
+        callback.onReceiveValue(file == null ? null : new Uri[] {file});
     }
 
     @Override public void onConfigurationChanged(Configuration configuration) {
